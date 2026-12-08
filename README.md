@@ -1,0 +1,38 @@
+# PR-MC — Multi-Agent PR Merge Coordinator & Migration Control Plane
+
+**PR-MC** is a standalone, local-first, MIT-licensed control plane and embedded **MCP (Model Context Protocol)** hub for coordinating AI agents across any GitHub repository's merge queue and database migrations.
+
+## Features
+
+- **One-Click Role Switchboard**: Designate **Antigravity**, **Codex**, **Claude Code**, **Grok Build**, or **GitHub Copilot Agents** as your active **PR Merge Coordinator (PR MC)** or **Migration Owner** with graceful drain or one-click force cutover.
+- **Dual-Write Live `AGENTS.md` Signal**: Broadcasts active ownership to a zero-CI GitHub state branch (`pr-mc/state/roles.json`), optional GitHub Repository Variables, optional pinned Release Board Issue headers, and a local mirror (`~/.pr-mc/state/<owner>/<repo>/roles.json`).
+- **Embedded MCP Server + Cross-Agent Message Bus**: Runs on both `stdio` (`pr-mc mcp`) and Streamable HTTP (`http://127.0.0.1:4317/mcp`) with 11 tools for authority gating, heartbeats, release recording, handoffs, and cross-vendor messaging.
+- **Adaptive 10–40 Release Rotation & Preloaded Setup Scripts**: Automatically stretches toward 40 releases during fast clean runs, tightens toward 10 during high-friction/conflict stretches, enforces wall-clock session caps, hydrates prompt-injection-safe templates, and walks an ordered fallback chain on stalls or quota errors.
+- **Comprehensive SQLite Telemetry & Continuous Queue Auditor**: Uses Node 24's built-in `node:sqlite` plus 30-day GitHub backfill to track merge velocity, stage p50/p90 cycle times, bottlenecks, flaky checks, CI minutes/cost, agent token spend, a 5-agent performance leaderboard, migration SLA health, and alert webhooks (Windows Toast, Slack, Discord, generic JSON).
+
+## Quickstart
+
+Requires **Node.js 24+** and an authenticated GitHub CLI (`gh auth login`) or `GITHUB_TOKEN`.
+
+```bash
+npm install
+npm run build
+npm start
+```
+
+Open `http://localhost:4317`, connect any GitHub repository (it starts safely in **Read-Only Analytics & Dry-Run Mode**), inspect live stats, copy the drop-in `AGENTS.md` block, and click **Install MCP** to wire up your local agents.
+
+## CLI Reference
+
+```bash
+pr-mc                                              # Start Web Command Deck + Streamable HTTP MCP + poller
+pr-mc mcp                                          # Start stdio MCP server
+pr-mc status --repo owner/name                     # Print live roles.json signal
+pr-mc switch --repo owner/name --role pr_mc --agent claude [--force]
+pr-mc init --repo owner/name [--preset <name>]     # Connect a repo and backfill telemetry
+pr-mc install-mcp --clients claude,codex,antigravity,grok,github --hooks --apply
+```
+
+## Private Repository Presets
+
+Keep private repository settings outside the open-source tree by placing JSON presets in `~/.pr-mc/presets/<name>.json` and passing `--preset <name>` (or typing `<name>` in the **Connect Repo** dialog).

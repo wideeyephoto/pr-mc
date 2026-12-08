@@ -1,0 +1,569 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { writeFileSafe } from '../core/config.js';
+import type { TelemetryDatabase } from '../core/db.js';
+import { hydrateSetupScript } from '../core/templates.js';
+import type {
+  AgentClientId,
+  AppConfig,
+  LaunchExecutionMode,
+  RepoConfig,
+  RoleLease,
+  RoleType,
+} from '../core/types.js';
+import type { GitHubClient } from '../github/client.js';
+import { ensureRoleWorktree } from '../github/worktrees.js';
+
+export interface ConsoleLogLine {
+  id: string;
+  repoId: string;
+  role: RoleType;
+  client: AgentClientId;
+  leaseId: string;
+  stream: 'stdout' | 'stderr' | 'system';
+  text: string;
+  at: string;
+}
+
+export interface LaunchOutcome {
+  launched: boolean;
+  mode: 'managed_subprocess' | 'interactive_terminal' | 'antigravity_api' | 'github_issue' | 'dry_run_artifact';
+  sessionId?: string;
+  pid?: number;
+  worktreePath?: string;
+  promptFilePath: string;
+  detail: string;
+}
+
+const RATE_LIMIT_RE = /rate.?limit|quota.?exceeded|429\b|overloaded|usage.?limit|credit balance/i;
+
+export class HybridLauncherSupervisor {
+  private readonly processes = new Map<string, ChildProcess>();
+  private readonly consoleBuffer: ConsoleLogLine[] = [];
+  private readonly listeners = new Set<(line: ConsoleLogLine) => void>();
+
+  constructor(
+    private readonly getAppConfig: () => AppConfig,
+    private readonly db: TelemetryDatabase,
+    private readonly github: GitHubClient,
+    private readonly onRateLimitOrCrash?: (repo: RepoConfig, lease: RoleLease, reason: string) => void,
+  ) {}
+
+  private procKey(repoId: string, role: RoleType): string {
+    return `${repoId}:${role}`;
+  }
+
+  public subscribeConsole(listener: (line: ConsoleLogLine) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  public getConsoleLines(repoId?: string, limit = 250): ConsoleLogLine[] {
+    const filtered = repoId
+      ? this.consoleBuffer.filter((l) => l.repoId === repoId)
+      : this.consoleBuffer;
+    return filtered.slice(-limit);
+  }
+
+  private appendLog(
+    repoId: string,
+    role: RoleType,
+    client: AgentClientId,
+    leaseId: string,
+    stream: ConsoleLogLine['stream'],
+    text: string,
+  ): void {
+    const entry: ConsoleLogLine = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      repoId,
+      role,
+      client,
+      leaseId,
+      stream,
+      text: text.slice(0, 4000),
+      at: new Date().toISOString(),
+    };
+    this.consoleBuffer.push(entry);
+    if (this.consoleBuffer.length > 1200) {
+      this.consoleBuffer.splice(0, this.consoleBuffer.length - 1200);
+    }
+    for (const listener of this.listeners) {
+      try {
+        listener(entry);
+      } catch {
+        // Ignore broken SSE subscriber
+      }
+    }
+  }
+
+  public isRunning(repoId: string, role: RoleType): { running: boolean; pid?: number } {
+    const proc = this.processes.get(this.procKey(repoId, role));
+    if (!proc || proc.killed || proc.exitCode !== null) return { running: false };
+    return { running: true, pid: proc.pid };
+  }
+
+  public killProcess(repoId: string, role: RoleType, reason = 'Operator requested stop'): boolean {
+    const key = this.procKey(repoId, role);
+    const proc = this.processes.get(key);
+    if (!proc) return false;
+    try {
+      proc.kill('SIGTERM');
+      setTimeout(() => {
+        if (proc.exitCode === null) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // already exited
+          }
+        }
+      }, 3000).unref();
+    } catch {
+      // ignore
+    }
+    this.processes.delete(key);
+    const lease = this.db.getCurrentLease(repoId, role);
+    if (lease) {
+      this.appendLog(repoId, role, lease.client, lease.leaseId, 'system', `Process stopped: ${reason}`);
+    }
+    return true;
+  }
+
+  public async retireAntigravityConversation(conversationId: string, role: RoleType): Promise<void> {
+    const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
+    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    if (!addr || !csrf || !conversationId) return;
+    try {
+      await fetch(`http://${addr}/product.v1.ConversationService/UpdateConversation`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrf,
+        },
+        body: JSON.stringify({
+          conversationId,
+          annotations: {
+            title: `Retired ${role === 'pr_mc' ? 'PR MC' : 'Migration Owner'}`,
+            archived: true,
+          },
+        }),
+      });
+    } catch {
+      // Non-fatal if Antigravity LS is not running
+    }
+  }
+
+  public async launchOrWake(params: {
+    repo: RepoConfig;
+    lease: RoleLease;
+    wakeReason?: string;
+    previousHandoffSummary?: string;
+    executionModeOverride?: LaunchExecutionMode;
+    dryRunOnly?: boolean;
+  }): Promise<LaunchOutcome> {
+    const { repo, lease, wakeReason, previousHandoffSummary, dryRunOnly = false } = params;
+    const app = this.getAppConfig();
+    const clientCfg = app.clients[lease.client];
+    const mode = params.executionModeOverride ?? clientCfg.executionMode;
+
+    // 1. Prepare isolated worktree (or API-only)
+    const wt = ensureRoleWorktree(app, repo, lease.role);
+    const cwd = wt.path && existsSync(wt.path) ? wt.path : repo.localRepoPath || process.cwd();
+
+    // 2. Hydrate prompt-injection-safe setup/wake script
+    const rt = this.db.getRepoRuntime(repo.id);
+    const mcpEndpoint = `http://${app.bindAddress}:${app.port}/mcp`;
+    const promptText = hydrateSetupScript({
+      repo,
+      role: lease.role,
+      lease,
+      mainSha: rt.mainSha,
+      autopilotEnabled: rt.autopilotEnabled,
+      mcpEndpoint,
+      openPrs: this.db.listPrSnapshots(repo.id, 'open'),
+      migrations: this.db.listMigrations(repo.id, 100),
+      previousHandoffSummary,
+      wakeReason,
+    });
+
+    // Save hydrated prompt artifact to ~/.pr-mc/prompts/ (safe for auditing & terminal handoff)
+    const promptDir = path.join(app.dataDir, 'prompts', repo.owner, repo.name);
+    mkdirSync(promptDir, { recursive: true });
+    const promptFilePath = path.join(promptDir, `${lease.leaseId}.md`);
+    writeFileSafe(promptFilePath, promptText);
+
+    if (dryRunOnly || repo.writeMode === 'read_only') {
+      const msg =
+        repo.writeMode === 'read_only'
+          ? `Dry-run (read_only mode): saved hydrated ${lease.client} prompt to ${promptFilePath}. Enable Live Write Sync to auto-spawn.`
+          : `Dry-run test: hydrated ${lease.client} prompt saved to ${promptFilePath}.`;
+      this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', msg);
+      return {
+        launched: false,
+        mode: 'dry_run_artifact',
+        worktreePath: wt.path,
+        promptFilePath,
+        detail: msg,
+      };
+    }
+
+    // 3. Client-specific dispatch
+    if (lease.client === 'antigravity') {
+      return this.launchAntigravity(repo, lease, promptText, promptFilePath, wt.path);
+    }
+    if (lease.client === 'github') {
+      return this.launchGitHubAgent(repo, lease, promptText, promptFilePath, wakeReason);
+    }
+
+    // Claude / Codex / Grok Build CLI adapters
+    const bin = clientCfg.binaryPath;
+    if (!bin || !existsSync(bin)) {
+      const msg = `${lease.client} binary not found (configure path in Settings). Hydrated prompt saved at ${promptFilePath}.`;
+      this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'stderr', msg);
+      return {
+        launched: false,
+        mode: 'dry_run_artifact',
+        worktreePath: wt.path,
+        promptFilePath,
+        detail: msg,
+      };
+    }
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...(clientCfg.env ?? {}),
+      PR_MC_REPO: repo.id,
+      PR_MC_ROLE: lease.role,
+      PR_MC_CLIENT: lease.client,
+      PR_MC_LEASE_ID: lease.leaseId,
+      PR_MC_MCP_URL: mcpEndpoint,
+      PR_MC_DATA_DIR: app.dataDir,
+    };
+
+    if (mode === 'interactive') {
+      return this.popOutInteractiveTerminal(repo, lease, bin, cwd, promptFilePath, childEnv);
+    }
+
+    return this.spawnHeadlessCli(repo, lease, bin, cwd, promptText, promptFilePath, childEnv, wakeReason);
+  }
+
+  private async launchAntigravity(
+    repo: RepoConfig,
+    lease: RoleLease,
+    promptText: string,
+    promptFilePath: string,
+    worktreePath?: string,
+  ): Promise<LaunchOutcome> {
+    const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
+    const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    const app = this.getAppConfig();
+    if (addr && csrf) {
+      try {
+        const res = await fetch(`http://${addr}/product.v1.ConversationService/CreateConversation`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': csrf,
+          },
+          body: JSON.stringify({
+            title: `${lease.role === 'pr_mc' ? 'PR MC' : 'Migration Owner'}: ${repo.id} (${lease.leaseId})`,
+            model: app.clients.antigravity.model || 'pro',
+            projectId: app.clients.antigravity.targetId || process.env.ANTIGRAVITY_PROJECT_ID || undefined,
+            tags: ['pr-mc', lease.role, repo.id],
+            prompt: [{ text: promptText }],
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { conversation?: { id?: string } };
+          const convId = data.conversation?.id;
+          if (convId) {
+            this.db.upsertLease({ ...lease, sessionId: convId, worktreePath });
+          }
+          const detail = `Created Antigravity conversation ${convId ?? '(id pending)'} via ConversationService.`;
+          this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', detail);
+          return {
+            launched: true,
+            mode: 'antigravity_api',
+            sessionId: convId,
+            worktreePath,
+            promptFilePath,
+            detail,
+          };
+        }
+      } catch (err) {
+        this.appendLog(
+          repo.id,
+          lease.role,
+          lease.client,
+          lease.leaseId,
+          'stderr',
+          `Antigravity ConversationService call failed: ${(err as Error).message}`,
+        );
+      }
+    }
+
+    const detail = `Antigravity LS env unavailable outside host IDE; hydrated prompt ready at ${promptFilePath} and MCP inbox updated.`;
+    this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', detail);
+    return {
+      launched: false,
+      mode: 'dry_run_artifact',
+      worktreePath,
+      promptFilePath,
+      detail,
+    };
+  }
+
+  private async launchGitHubAgent(
+    repo: RepoConfig,
+    lease: RoleLease,
+    promptText: string,
+    promptFilePath: string,
+    wakeReason?: string,
+  ): Promise<LaunchOutcome> {
+    try {
+      // Reuse existing lease tracking issue if already created; otherwise open a fresh lease issue
+      if (lease.sessionId && /^\d+$/.test(lease.sessionId)) {
+        const issueNum = Number(lease.sessionId);
+        await this.github.request(
+          `repos/${repo.owner}/${repo.name}/issues/${issueNum}/comments`,
+          {
+            method: 'POST',
+            body: {
+              body: `@copilot Wake event for lease \`${lease.leaseId}\`: ${wakeReason ?? 'Queue update'}.\n\nRead \`roles.json\` on \`${repo.preset.stateBranch}\` and advance the queue according to the lease runbook.`,
+            },
+          },
+        );
+        const detail = `Posted @copilot wake comment to GitHub lease issue #${issueNum}.`;
+        this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', detail);
+        return {
+          launched: true,
+          mode: 'github_issue',
+          sessionId: String(issueNum),
+          promptFilePath,
+          detail,
+        };
+      }
+
+      const created = await this.github.request<{ number: number; html_url: string }>(
+        `repos/${repo.owner}/${repo.name}/issues`,
+        {
+          method: 'POST',
+          body: {
+            title: `[PR-MC] ${lease.role === 'pr_mc' ? 'PR Merge Coordinator' : 'Migration Owner'} Lease ${lease.leaseId}`,
+            body: `@copilot\n\n${promptText}`,
+          },
+        },
+      );
+      const issueNum = created.data?.number;
+      if (issueNum) {
+        this.db.upsertLease({ ...lease, sessionId: String(issueNum) });
+      }
+      const detail = `Opened GitHub Copilot lease issue #${issueNum ?? '?'} (${created.data?.html_url ?? ''}).`;
+      this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', detail);
+      return {
+        launched: true,
+        mode: 'github_issue',
+        sessionId: issueNum ? String(issueNum) : undefined,
+        promptFilePath,
+        detail,
+      };
+    } catch (err) {
+      const detail = `GitHub Agent dispatch failed: ${(err as Error).message}. Prompt saved at ${promptFilePath}.`;
+      this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'stderr', detail);
+      return {
+        launched: false,
+        mode: 'dry_run_artifact',
+        promptFilePath,
+        detail,
+      };
+    }
+  }
+
+  private popOutInteractiveTerminal(
+    repo: RepoConfig,
+    lease: RoleLease,
+    bin: string,
+    cwd: string,
+    promptFilePath: string,
+    env: NodeJS.ProcessEnv,
+  ): LaunchOutcome {
+    const title = `PR-MC ${lease.role} (${lease.client}) - ${repo.id}`;
+    let child: ChildProcess;
+    if (process.platform === 'win32') {
+      const cliCmd =
+        lease.client === 'grok'
+          ? `"${bin}" --cwd "${cwd}"`
+          : `"${bin}"`;
+      child = spawn(
+        'cmd.exe',
+        ['/c', 'start', title, 'cmd.exe', '/k', `cd /d "${cwd}" && echo Hydrated prompt: ${promptFilePath} && ${cliCmd}`],
+        { env, detached: true, stdio: 'ignore' },
+      );
+    } else {
+      child = spawn(bin, [], { cwd, env, detached: true, stdio: 'ignore' });
+    }
+    child.unref();
+    const detail = `Popped out interactive terminal for ${lease.client} in ${cwd} (prompt: ${promptFilePath}).`;
+    this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', detail);
+    return {
+      launched: true,
+      mode: 'interactive_terminal',
+      pid: child.pid,
+      worktreePath: cwd,
+      promptFilePath,
+      detail,
+    };
+  }
+
+  private spawnHeadlessCli(
+    repo: RepoConfig,
+    lease: RoleLease,
+    bin: string,
+    cwd: string,
+    promptText: string,
+    promptFilePath: string,
+    env: NodeJS.ProcessEnv,
+    wakeReason?: string,
+  ): LaunchOutcome {
+    const key = this.procKey(repo.id, lease.role);
+    const existing = this.processes.get(key);
+    if (existing && existing.exitCode === null) {
+      const msg = `${lease.client} process (PID ${existing.pid}) is already active for ${lease.leaseId}; queued wake in MCP inbox instead of spawning duplicate.`;
+      this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', msg);
+      return {
+        launched: false,
+        mode: 'managed_subprocess',
+        pid: existing.pid,
+        sessionId: lease.sessionId,
+        worktreePath: cwd,
+        promptFilePath,
+        detail: msg,
+      };
+    }
+
+    const wakePrompt =
+      lease.sessionId && wakeReason
+        ? `Wake event for lease ${lease.leaseId}: ${wakeReason}. Call read_agent_inbox and check_authority on pr-mc MCP before acting.`
+        : promptText;
+
+    let args: string[];
+    if (lease.client === 'claude') {
+      args = lease.sessionId
+        ? ['--resume', lease.sessionId, '-p', wakePrompt, '--output-format', 'stream-json']
+        : ['-p', wakePrompt, '--output-format', 'stream-json'];
+    } else if (lease.client === 'codex') {
+      args = lease.sessionId
+        ? ['exec', 'resume', lease.sessionId, wakePrompt]
+        : ['exec', wakePrompt];
+    } else {
+      // grok.exe
+      args = lease.sessionId
+        ? ['--cwd', cwd, '-c', wakePrompt]
+        : ['--cwd', cwd, wakePrompt];
+    }
+
+    const extra = this.getAppConfig().clients[lease.client].extraArgs ?? [];
+    const child = spawn(bin, [...extra, ...args], {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    this.processes.set(key, child);
+    this.db.upsertLease({ ...lease, processPid: child.pid, worktreePath: cwd });
+    this.appendLog(
+      repo.id,
+      lease.role,
+      lease.client,
+      lease.leaseId,
+      'system',
+      `Spawned ${lease.client} headless runner (PID ${child.pid ?? '?'}) in ${cwd}${lease.sessionId ? ` [resuming ${lease.sessionId}]` : ''}.`,
+    );
+
+    let rateLimitHit = false;
+
+    const handleChunk = (stream: 'stdout' | 'stderr', buf: Buffer) => {
+      const lines = buf.toString('utf8').split(/\r?\n/).filter((l) => l.length > 0);
+      for (const line of lines) {
+        this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, stream, line);
+
+        // Parse Claude stream-json session_id & cost/token telemetry automatically
+        if (stream === 'stdout' && line.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(line) as {
+              session_id?: string;
+              total_cost_usd?: number;
+              usage?: { input_tokens?: number; output_tokens?: number };
+            };
+            const currentLease = this.db.getLease(lease.leaseId);
+            if (currentLease) {
+              const tokens =
+                (parsed.usage?.input_tokens ?? 0) + (parsed.usage?.output_tokens ?? 0);
+              const cost = parsed.total_cost_usd ?? 0;
+              if (parsed.session_id || tokens > 0 || cost > 0) {
+                this.db.upsertLease({
+                  ...currentLease,
+                  sessionId: parsed.session_id ?? currentLease.sessionId,
+                  estimatedTokens: currentLease.estimatedTokens + tokens,
+                  estimatedCostUsd: Number((currentLease.estimatedCostUsd + cost).toFixed(4)),
+                  lastHeartbeatAt: new Date().toISOString(),
+                });
+              }
+            }
+          } catch {
+            // Plain text line
+          }
+        }
+
+        if (!rateLimitHit && RATE_LIMIT_RE.test(line)) {
+          rateLimitHit = true;
+          const currentLease = this.db.getLease(lease.leaseId);
+          if (currentLease) {
+            this.db.upsertLease({ ...currentLease, quotaWarning: true });
+            this.onRateLimitOrCrash?.(repo, currentLease, `Rate-limit or quota error detected in ${lease.client} output: ${line.slice(0, 160)}`);
+          }
+        }
+      }
+    };
+
+    child.stdout?.on('data', (b: Buffer) => handleChunk('stdout', b));
+    child.stderr?.on('data', (b: Buffer) => handleChunk('stderr', b));
+
+    child.on('exit', (code, signal) => {
+      if (this.processes.get(key) === child) {
+        this.processes.delete(key);
+      }
+      this.appendLog(
+        repo.id,
+        lease.role,
+        lease.client,
+        lease.leaseId,
+        code === 0 ? 'system' : 'stderr',
+        `${lease.client} exited (code=${code ?? 'null'}, signal=${signal ?? 'none'}).`,
+      );
+      if (code && code !== 0 && !rateLimitHit) {
+        const currentLease = this.db.getLease(lease.leaseId);
+        if (currentLease && currentLease.status === 'active') {
+          this.onRateLimitOrCrash?.(
+            repo,
+            currentLease,
+            `${lease.client} runner exited unexpectedly with code ${code}.`,
+          );
+        }
+      }
+    });
+
+    return {
+      launched: true,
+      mode: 'managed_subprocess',
+      pid: child.pid,
+      sessionId: lease.sessionId,
+      worktreePath: cwd,
+      promptFilePath,
+      detail: `Spawned ${lease.client} headless subprocess (PID ${child.pid ?? '?'}).`,
+    };
+  }
+}
