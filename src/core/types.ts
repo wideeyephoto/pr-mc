@@ -1,9 +1,10 @@
-export type AgentClientId = 'antigravity' | 'codex' | 'claude' | 'grok' | 'github';
+export type AgentClientId = 'antigravity' | 'codex' | 'claude' | 'muse' | 'grok' | 'github';
 
 export const ALL_AGENTS: readonly AgentClientId[] = [
   'antigravity',
   'codex',
   'claude',
+  'muse',
   'grok',
   'github',
 ] as const;
@@ -12,6 +13,7 @@ export const AGENT_LABELS: Record<AgentClientId, string> = {
   antigravity: 'Antigravity',
   codex: 'Codex',
   claude: 'Claude',
+  muse: 'Muse',
   grok: 'Grok',
   github: 'GitHub Agents',
 };

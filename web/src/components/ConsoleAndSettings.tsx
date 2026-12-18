@@ -339,7 +339,7 @@ export const ScriptsSettingsTab: React.FC<{
         <div className="card-header">
           <div>
             <h3 className="card-title"><Wrench size={17} /> Drop-in AGENTS.md Live Signal Block</h3>
-            <p className="card-subtitle">Paste this once into any repository&apos;s AGENTS.md so all 5 agents read the live PR MC &amp; Migration Owner automatically</p>
+            <p className="card-subtitle">Paste this once into any repository&apos;s AGENTS.md so all 6 agents read the live PR MC &amp; Migration Owner automatically</p>
           </div>
           {scriptData?.agentsMdSnippet && (
             <button className="btn btn-primary" onClick={() => copyText(scriptData.agentsMdSnippet, 'AGENTS.md snippet')}>
@@ -423,7 +423,7 @@ export const ScriptsSettingsTab: React.FC<{
             <input className="input" type="number" min={5} max={120} value={stallMin} onChange={(e) => setStallMin(Number(e.target.value))} />
           </div>
           <div className="form-row">
-            <label>Ordered Fallback Chain (comma-separated: claude, codex, antigravity, grok, github)</label>
+            <label>Ordered Fallback Chain (comma-separated: claude, codex, antigravity, muse, grok, github)</label>
             <input className="input" value={fallbackText} onChange={(e) => setFallbackText(e.target.value)} />
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 12 }}>
@@ -474,7 +474,7 @@ export const ScriptsSettingsTab: React.FC<{
               </div>
             ))}
           </div>
-          <button className="btn btn-primary" onClick={() => applyMcp(ALL_AGENTS)}>Install MCP for All 5 Agents</button>
+          <button className="btn btn-primary" onClick={() => applyMcp(ALL_AGENTS)}>Install MCP for All 6 Agents</button>
 
           {/* Cloudflare Remote Tunnel */}
           <div style={{ marginTop: 18, borderTop: '1px solid var(--border)', paddingTop: 14 }}>

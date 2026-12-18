@@ -396,7 +396,9 @@ export class HybridLauncherSupervisor {
       const cliCmd =
         lease.client === 'grok'
           ? `"${bin}" --cwd "${cwd}"`
-          : `"${bin}"`;
+          : lease.client === 'muse'
+            ? `"${bin}" --workspace "${cwd}"`
+            : `"${bin}"`;
       child = spawn(
         'cmd.exe',
         ['/c', 'start', title, 'cmd.exe', '/k', `cd /d "${cwd}" && echo Hydrated prompt: ${promptFilePath} && ${cliCmd}`],
@@ -450,6 +452,7 @@ export class HybridLauncherSupervisor {
         : promptText;
 
     let args: string[];
+    const clientCfg = this.getAppConfig().clients[lease.client];
     if (lease.client === 'claude') {
       args = lease.sessionId
         ? ['--resume', lease.sessionId, '-p', wakePrompt, '--output-format', 'stream-json']
@@ -458,6 +461,11 @@ export class HybridLauncherSupervisor {
       args = lease.sessionId
         ? ['exec', 'resume', lease.sessionId, wakePrompt]
         : ['exec', wakePrompt];
+    } else if (lease.client === 'muse') {
+      const modelArgs = clientCfg.model ? ['--model', clientCfg.model] : [];
+      args = lease.sessionId && wakeReason
+        ? ['exec', '--workspace', cwd, '--json', '--yolo', '--disable-request-user-input', ...modelArgs, wakePrompt]
+        : ['exec', '--prompt-file', promptFilePath, '--workspace', cwd, '--json', '--yolo', '--disable-request-user-input', ...modelArgs];
     } else {
       // grok.exe
       args = lease.sessionId
@@ -465,12 +473,13 @@ export class HybridLauncherSupervisor {
         : ['--cwd', cwd, wakePrompt];
     }
 
-    const extra = this.getAppConfig().clients[lease.client].extraArgs ?? [];
+    const extra = clientCfg.extraArgs ?? [];
     const child = spawn(bin, [...extra, ...args], {
       cwd,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin),
     });
 
     this.processes.set(key, child);

@@ -21,6 +21,7 @@
   --ag-color: #60a5fa;
   --codex-color: #34d399;
   --claude-color: #fb923c;
+  --muse-color: #f472b6;
   --grok-color: #c084fc;
   --github-color: #e2e8f0;
   --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
@@ -48,6 +49,7 @@
   --ag-color: #1d4ed8;
   --codex-color: #047857;
   --claude-color: #c2410c;
+  --muse-color: #be185d;
   --grok-color: #7e22ce;
   --github-color: #1e293b;
   --shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
@@ -276,11 +278,17 @@ textarea {
 
 .agent-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 10px;
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1180px) {
+  .agent-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
   .agent-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

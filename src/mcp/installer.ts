@@ -117,6 +117,7 @@ export function buildMcpInstallPlans(config: AppConfig, repoLocalPath?: string):
   const antigravityPath = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
   const claudePath = path.join(home, '.claude.json');
   const codexPath = path.join(home, '.codex', 'config.toml');
+  const musePath = path.join(home, '.config', 'muse', 'settings.json');
   const grokHome = config.clients.grok.env?.GROK_HOME || path.join(home, '.grok');
   const grokPath = path.join(grokHome, 'mcp.json');
   const githubPath = repoLocalPath
@@ -175,6 +176,24 @@ export function buildMcpInstallPlans(config: AppConfig, repoLocalPath?: string):
       exists: existsSync(codexPath),
       format: 'toml',
       preview: `[mcp_servers.pr_mc]\nurl = "${httpUrl}"\n`,
+    },
+    {
+      client: 'muse',
+      configPath: musePath,
+      exists: existsSync(musePath),
+      format: 'json',
+      preview: JSON.stringify(
+        {
+          mcpServers: {
+            'pr-mc': {
+              type: 'streamable-http',
+              url: httpUrl,
+            },
+          },
+        },
+        null,
+        2,
+      ),
     },
     {
       client: 'grok',
@@ -236,7 +255,7 @@ export function applyMcpInstall(
       let doc: Record<string, unknown> = {};
       if (existsSync(plan.configPath)) {
         try {
-          doc = JSON.parse(readFileSync(plan.configPath, 'utf8')) as Record<string, unknown>;
+          doc = JSON.parse(readFileSync(plan.configPath, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
         } catch {
           results.push({
             client,
@@ -254,7 +273,9 @@ export function applyMcpInstall(
       servers['pr-mc'] =
         client === 'antigravity'
           ? { serverUrl: httpUrl }
-          : { type: 'http', url: httpUrl };
+          : client === 'muse'
+            ? { type: 'streamable-http', url: httpUrl }
+            : { type: 'http', url: httpUrl };
       doc.mcpServers = servers;
 
       if (client === 'claude' && options.installClaudeHooks) {
@@ -263,7 +284,7 @@ export function applyMcpInstall(
         let settings: Record<string, unknown> = {};
         if (existsSync(settingsPath)) {
           try {
-            settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+            settings = JSON.parse(readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
           } catch {
             settings = {};
           }

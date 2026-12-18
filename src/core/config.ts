@@ -121,6 +121,31 @@ export function discoverClientBinary(client: AgentClientId): string | undefined 
         '/opt/homebrew/bin/codex',
       );
     }
+  } else if (client === 'muse') {
+    if (process.platform === 'win32') {
+      const museDir = path.join(home, 'AppData', 'Local', 'Programs', 'muse');
+      const versionFile = path.join(museDir, '.muse-version');
+      if (existsSync(versionFile)) {
+        try {
+          const ver = readFileSync(versionFile, 'utf8').trim();
+          const versionedExe = path.join(museDir, `muse-bin-${ver}.exe`);
+          if (ver && existsSync(versionedExe)) return versionedExe;
+        } catch {
+          // Fall through to standard candidate lookup
+        }
+      }
+      const onPath = whichBinary('muse');
+      if (onPath) return onPath;
+      candidates.push(
+        path.join(museDir, 'muse.exe'),
+        path.join(museDir, 'muse.cmd'),
+        path.join(home, '.local', 'bin', 'muse.exe'),
+      );
+    } else {
+      const onPath = whichBinary('muse');
+      if (onPath) return onPath;
+      candidates.push(path.join(home, '.local', 'bin', 'muse'), '/usr/local/bin/muse');
+    }
   } else if (client === 'grok') {
     const onPath = whichBinary('grok');
     if (onPath) return onPath;
@@ -184,6 +209,11 @@ export function defaultClientConfigs(): Record<AgentClientId, ClientLauncherConf
       binaryPath: discoverClientBinary('claude'),
       executionMode: 'headless',
     },
+    muse: {
+      enabled: true,
+      binaryPath: discoverClientBinary('muse'),
+      executionMode: 'headless',
+    },
     grok: {
       enabled: true,
       binaryPath: discoverClientBinary('grok'),
@@ -216,7 +246,7 @@ export function createDefaultRepoConfig(
     separationOfDuties: true,
     strictVendorSeparation: false,
     allowedActors: [owner],
-    fallbackChain: ['claude', 'codex', 'antigravity', 'grok', 'github'],
+    fallbackChain: ['claude', 'codex', 'antigravity', 'muse', 'grok', 'github'],
     stallTimeoutMinutes: 15,
     pollIntervalSeconds: 20,
     rotationPolicy: { ...DEFAULT_ROTATION_POLICY },

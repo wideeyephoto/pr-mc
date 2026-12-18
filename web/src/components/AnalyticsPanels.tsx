@@ -140,7 +140,7 @@ export const CommandQueueTab: React.FC<{
               )}
             </>
           ) : (
-            <p className="card-subtitle">Click one of the five agents above to designate a PR Merge Coordinator and start tracking adaptive rotation.</p>
+            <p className="card-subtitle">Click one of the six agents above to designate a PR Merge Coordinator and start tracking adaptive rotation.</p>
           )}
         </div>
 
@@ -379,7 +379,7 @@ export const AnalyticsLeaderboardTab: React.FC<{ stats: any }> = ({ stats }) => 
         <div className="card-header">
           <div>
             <h3 className="card-title"><Trophy size={17} /> 5-Agent Performance Leaderboard</h3>
-            <p className="card-subtitle">Side-by-side comparison across Antigravity, Codex, Claude, Grok, and GitHub Agents</p>
+            <p className="card-subtitle">Side-by-side comparison across Antigravity, Codex, Claude, Muse, Grok, and GitHub Agents</p>
           </div>
           <span className="pill"><DollarSign size={13} /> Avg Pushes/PR: {stats.throughput.avgPushesPerPr ?? '—'} · Avg Files/PR: {stats.throughput.avgFilesPerPr ?? '—'}</span>
         </div>

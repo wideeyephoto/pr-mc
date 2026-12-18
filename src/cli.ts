@@ -29,7 +29,7 @@ Usage:
   pr-mc [serve] [--port 4317] [--data-dir <path>]    Start Web Command Deck + Streamable HTTP MCP + poller
   pr-mc mcp [--data-dir <path>]                      Run stdio MCP server (for local CLI agents)
   pr-mc status [--repo owner/name]                   Print live PR MC & Migration Owner signal
-  pr-mc switch --repo owner/name --role pr_mc|migration_owner --agent antigravity|codex|claude|grok|github [--force]
+  pr-mc switch --repo owner/name --role pr_mc|migration_owner --agent antigravity|codex|claude|muse|grok|github [--force]
   pr-mc init --repo owner/name [--preset <name>]     Connect a GitHub repository
   pr-mc install-mcp [--clients claude,codex,...] [--hooks] [--apply]
 `);
@@ -88,7 +88,7 @@ Usage:
     const role = (getFlag(args, '--role') || 'pr_mc') as RoleType;
     const agent = getFlag(args, '--agent') as AgentClientId | undefined;
     if (!agent) {
-      console.error('Provide --agent antigravity|codex|claude|grok|github');
+      console.error('Provide --agent antigravity|codex|claude|muse|grok|github');
       process.exit(1);
     }
     const runtime = new PrMcRuntime(dataDir);
@@ -113,7 +113,7 @@ Usage:
     try {
       const clientsRaw = getFlag(args, '--clients');
       const clients = (
-        clientsRaw ? clientsRaw.split(',') : ['antigravity', 'codex', 'claude', 'grok', 'github']
+        clientsRaw ? clientsRaw.split(',') : ['antigravity', 'codex', 'claude', 'muse', 'grok', 'github']
       ) as AgentClientId[];
       if (hasFlag(args, '--apply')) {
         const res = applyMcpInstall(runtime.config, clients, {

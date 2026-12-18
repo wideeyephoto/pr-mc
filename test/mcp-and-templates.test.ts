@@ -13,6 +13,7 @@ import type { AppConfig } from '../src/core/types.js';
 import { GitHubClient } from '../src/github/client.js';
 import { DualWriteStateSync } from '../src/github/state-sync.js';
 import { CrossAgentMessageBus } from '../src/mcp/message-bus.js';
+import { buildMcpInstallPlans } from '../src/mcp/installer.js';
 import { createPrMcMcpServer } from '../src/mcp/server.js';
 
 describe('MCP Server, Cross-Agent Bus & Prompt-Injection-Safe Templates', () => {
@@ -176,7 +177,16 @@ describe('MCP Server, Cross-Agent Bus & Prompt-Injection-Safe Templates', () => 
       const stats = computeRepoFullStats(db, repo, '7d');
       const grokRow = stats.leaderboard.find((r) => r.client === 'grok');
       expect(grokRow?.merges).toBe(1);
+      expect(stats.leaderboard.some((r) => r.client === 'muse')).toBe(true);
       expect(stats.costAndResources.totalCiMinutesInWindow).toBe(12);
+
+      // 6. Muse MCP install plan uses streamable-http under ~/.config/muse/settings.json
+      const musePlan = buildMcpInstallPlans(app).find((p) => p.client === 'muse');
+      expect(musePlan?.configPath).toMatch(/\.config[\\/]muse[\\/]settings\.json$/);
+      expect(JSON.parse(musePlan!.preview).mcpServers['pr-mc']).toEqual({
+        type: 'streamable-http',
+        url: 'http://127.0.0.1:4317/mcp',
+      });
     } finally {
       await client.close();
       await server.close();
