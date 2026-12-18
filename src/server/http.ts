@@ -247,7 +247,18 @@ export function createPrMcHttpServer(runtime: PrMcRuntime): http.Server {
           }
         }
         saveConfig(runtime.config);
+        runtime.clearPreflightCache();
         return sendJson(res, 200, { ok: true, overview: runtime.getOverview() });
+      }
+
+      // Check that an agent's program exists, runs and is signed in (optionally at a candidate path)
+      if (pathname === '/api/clients/test' && method === 'POST') {
+        const body = (await readJsonBody(req)) as { client: AgentClientId; binaryPath?: string };
+        if (!body.client || !runtime.config.clients[body.client]) {
+          return sendJson(res, 400, { error: 'Unknown client.' });
+        }
+        const result = await runtime.preflight(body.client, true, body.binaryPath?.trim() || undefined);
+        return sendJson(res, 200, { result });
       }
 
       if (pathname === '/api/tunnel/start' && method === 'POST') {
@@ -312,6 +323,10 @@ export function createPrMcHttpServer(runtime: PrMcRuntime): http.Server {
               pr_mc: runtime.launchers.isRunning(repo.id, 'pr_mc'),
               migration_owner: runtime.launchers.isRunning(repo.id, 'migration_owner'),
             },
+            liveness: {
+              pr_mc: runtime.getRoleLiveness(repo, 'pr_mc'),
+              migration_owner: runtime.getRoleLiveness(repo, 'migration_owner'),
+            },
           });
         }
 
@@ -322,6 +337,7 @@ export function createPrMcHttpServer(runtime: PrMcRuntime): http.Server {
             force?: boolean;
             reason?: string;
             executionModeOverride?: LaunchExecutionMode;
+            skipPreflight?: boolean;
           };
           const out = await runtime.switchRole({
             repoId: repo.id,
@@ -330,6 +346,7 @@ export function createPrMcHttpServer(runtime: PrMcRuntime): http.Server {
             force: body.force,
             reason: body.reason,
             executionModeOverride: body.executionModeOverride,
+            skipPreflight: body.skipPreflight,
           });
           return sendJson(res, 200, out);
         }

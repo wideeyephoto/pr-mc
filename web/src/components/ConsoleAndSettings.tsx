@@ -223,6 +223,7 @@ export const ScriptsSettingsTab: React.FC<{
   const [maxRel, setMaxRel] = useState(repo.rotationPolicy.maxReleases);
   const [baseRel, setBaseRel] = useState(repo.rotationPolicy.baseReleases);
   const [stallMin, setStallMin] = useState(repo.stallTimeoutMinutes);
+  const [graceMin, setGraceMin] = useState(repo.launchGraceMinutes ?? 3);
   const [sod, setSod] = useState(repo.separationOfDuties);
   const [strictVendor, setStrictVendor] = useState(repo.strictVendorSeparation);
   const [writeMode, setWriteMode] = useState<'read_only' | 'live'>(repo.writeMode);
@@ -265,6 +266,7 @@ export const ScriptsSettingsTab: React.FC<{
       body: JSON.stringify({
         writeMode,
         stallTimeoutMinutes: Number(stallMin),
+        launchGraceMinutes: Math.max(1, Number(graceMin) || 3),
         separationOfDuties: sod,
         strictVendorSeparation: strictVendor,
         fallbackChain: chain.length > 0 ? chain : repo.fallbackChain,
@@ -333,6 +335,8 @@ export const ScriptsSettingsTab: React.FC<{
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {statusMsg && <div className="banner banner-info">{statusMsg}</div>}
+
+      <AgentProgramsCard overview={overview} onRefresh={onRefresh} />
 
       {/* AGENTS.md Live Signal Snippet */}
       <div className="card">
@@ -423,6 +427,10 @@ export const ScriptsSettingsTab: React.FC<{
             <input className="input" type="number" min={5} max={120} value={stallMin} onChange={(e) => setStallMin(Number(e.target.value))} />
           </div>
           <div className="form-row">
+            <label>Launch Check-in Grace (minutes before a silent new agent counts as not running)</label>
+            <input className="input" type="number" min={1} max={30} value={graceMin} onChange={(e) => setGraceMin(Number(e.target.value))} />
+          </div>
+          <div className="form-row">
             <label>Ordered Fallback Chain (comma-separated: claude, codex, antigravity, muse, grok, github)</label>
             <input className="input" value={fallbackText} onChange={(e) => setFallbackText(e.target.value)} />
           </div>
@@ -492,6 +500,90 @@ export const ScriptsSettingsTab: React.FC<{
             </div>
           </div>
         </div>
+      </div>
+    </div>
+  );
+};
+
+const CLI_AGENTS: AgentClientId[] = ['claude', 'codex', 'muse', 'grok'];
+
+/** Program paths for local agents, with a Test button that runs the same preflight check a role switch uses. */
+const AgentProgramsCard: React.FC<{ overview: any; onRefresh: () => void }> = ({ overview, onRefresh }) => {
+  const [paths, setPaths] = useState<Record<string, string>>({});
+  const [results, setResults] = useState<Record<string, any>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+
+  useEffect(() => {
+    const next: Record<string, string> = {};
+    for (const c of CLI_AGENTS) next[c] = overview?.clients?.[c]?.binaryPath ?? '';
+    setPaths(next);
+  }, [overview?.clients]);
+
+  const test = async (client: AgentClientId) => {
+    setBusy(client);
+    try {
+      const res = await apiFetch<{ result: any }>('/api/clients/test', {
+        method: 'POST',
+        body: JSON.stringify({ client, binaryPath: paths[client] || undefined }),
+      });
+      setResults((prev) => ({ ...prev, [client]: res.result }));
+    } catch (err) {
+      setResults((prev) => ({ ...prev, [client]: { ok: false, detail: (err as Error).message } }));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const save = async (client: AgentClientId) => {
+    setBusy(client);
+    try {
+      await apiFetch('/api/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ clients: { [client]: { binaryPath: paths[client]?.trim() ?? '' } } }),
+      });
+      onRefresh();
+      await test(client);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="card">
+      <div className="card-header">
+        <div>
+          <h3 className="card-title"><Wrench size={17} /> Agent Programs</h3>
+          <p className="card-subtitle">
+            Where PR-MC finds each local agent. Test runs the same check a role switch does: the program starts and, for Grok, is signed in.
+            Leave a path blank to let PR-MC look for it at launch.
+          </p>
+        </div>
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {CLI_AGENTS.map((client) => {
+          const r = results[client];
+          return (
+            <div key={client} className="form-row">
+              <label>{AGENT_DISPLAY[client].label}</label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  className="input mono"
+                  style={{ flex: 1 }}
+                  placeholder="Not found yet: paste the full path to the program"
+                  value={paths[client] ?? ''}
+                  onChange={(e) => setPaths((prev) => ({ ...prev, [client]: e.target.value }))}
+                />
+                <button className="btn" disabled={busy === client} onClick={() => void test(client)}>Test</button>
+                <button className="btn btn-primary" disabled={busy === client} onClick={() => void save(client)}>Save</button>
+              </div>
+              {r && (
+                <span className={`pill ${r.ok ? 'pill-success' : 'pill-danger'}`} style={{ marginTop: 6, whiteSpace: 'normal' }}>
+                  {r.ok ? 'Ready' : 'Not ready'}: {r.detail}
+                </span>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

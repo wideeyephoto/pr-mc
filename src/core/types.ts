@@ -118,8 +118,54 @@ export interface RepoConfig {
   preset: RepoPresetOptions;
   customScripts: Partial<Record<RoleType, Partial<Record<AgentClientId | 'default', string>>>>;
   webhooks: WebhookTarget[];
+  /** When enabled, the Migration Owner role is held by an agent PR-MC does not launch (for example a cloud thread). */
+  externalMigrationOwner?: ExternalRoleHolder;
+  /** Minutes a freshly launched local agent has to check in before it is treated as not running. Default 3. */
+  launchGraceMinutes?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ExternalRoleHolder {
+  enabled: boolean;
+  /** Who holds the role, shown on the dashboard (for example "Claude cloud thread"). */
+  label: string;
+  setAt?: string;
+}
+
+export type LivenessState =
+  | 'none'
+  | 'starting'
+  | 'alive'
+  | 'stale'
+  | 'never_checked_in'
+  | 'never_launched'
+  | 'process_exited'
+  | 'remote'
+  | 'external';
+
+export interface RoleLiveness {
+  role: RoleType;
+  leaseId?: string;
+  client?: AgentClientId;
+  state: LivenessState;
+  /** True when this state means nobody is actually doing the role's work. */
+  notRunning: boolean;
+  lastHeartbeatAt?: string;
+  lastOutputAt?: string;
+  processPid?: number;
+  processAlive?: boolean;
+  ageMinutes?: number;
+  detail: string;
+}
+
+export interface ClientPreflightResult {
+  client: AgentClientId;
+  ok: boolean;
+  binaryPath?: string;
+  version?: string;
+  detail: string;
+  checkedAt: string;
 }
 
 export interface AppConfig {
@@ -317,7 +363,8 @@ export interface AuditFinding {
     | 'unapplied_migration_sla'
     | 'missing_migration_bookend'
     | 'split_brain_attempt'
-    | 'coordinator_failover';
+    | 'coordinator_failover'
+    | 'agent_not_running';
   severity: 'info' | 'warning' | 'critical';
   prNumber?: number;
   migrationVersion?: string;

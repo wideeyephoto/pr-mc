@@ -11,6 +11,10 @@ export interface McpInstallPlanItem {
   format: 'json' | 'toml' | 'snippet';
   preview: string;
   hookScriptPath?: string;
+  /** TOML table name for format 'toml' (Codex uses mcp_servers.pr_mc, Grok uses mcp_servers.pr-mc). */
+  tomlSection?: string;
+  /** Extra TOML lines written under the table. */
+  tomlExtraLines?: string[];
 }
 
 const GUARD_HOOK_SCRIPT = `#!/usr/bin/env node
@@ -119,7 +123,8 @@ export function buildMcpInstallPlans(config: AppConfig, repoLocalPath?: string):
   const codexPath = path.join(home, '.codex', 'config.toml');
   const musePath = path.join(home, '.config', 'muse', 'settings.json');
   const grokHome = config.clients.grok.env?.GROK_HOME || path.join(home, '.grok');
-  const grokPath = path.join(grokHome, 'mcp.json');
+  // Grok Build reads MCP servers from config.toml (the same file `grok mcp add --scope user` writes).
+  const grokPath = path.join(grokHome, 'config.toml');
   const githubPath = repoLocalPath
     ? path.join(repoLocalPath, '.github', 'copilot', 'mcp.json')
     : path.join(config.dataDir, 'snippets', 'github-copilot-mcp.json');
@@ -175,6 +180,7 @@ export function buildMcpInstallPlans(config: AppConfig, repoLocalPath?: string):
       configPath: codexPath,
       exists: existsSync(codexPath),
       format: 'toml',
+      tomlSection: 'mcp_servers.pr_mc',
       preview: `[mcp_servers.pr_mc]\nurl = "${httpUrl}"\n`,
     },
     {
@@ -199,19 +205,10 @@ export function buildMcpInstallPlans(config: AppConfig, repoLocalPath?: string):
       client: 'grok',
       configPath: grokPath,
       exists: existsSync(grokPath),
-      format: 'json',
-      preview: JSON.stringify(
-        {
-          mcpServers: {
-            'pr-mc': {
-              type: 'http',
-              url: httpUrl,
-            },
-          },
-        },
-        null,
-        2,
-      ),
+      format: 'toml',
+      tomlSection: 'mcp_servers.pr-mc',
+      tomlExtraLines: ['enabled = true'],
+      preview: `[mcp_servers.pr-mc]\nurl = "${httpUrl}"\nenabled = true\n`,
     },
     {
       client: 'github',
@@ -319,19 +316,36 @@ export function applyMcpInstall(
       });
     } else if (plan.format === 'toml') {
       const existing = existsSync(plan.configPath) ? readFileSync(plan.configPath, 'utf8') : '';
-      const block = `\n[mcp_servers.pr_mc]\nurl = "${httpUrl}"\n`;
-      const next = existing.includes('[mcp_servers.pr_mc]')
-        ? existing.replace(/\[mcp_servers\.pr_mc\][\s\S]*?(?=\n\[|$)/, `[mcp_servers.pr_mc]\nurl = "${httpUrl}"`)
-        : existing.trimEnd() + '\n' + block;
+      const next = upsertTomlTable(existing, plan.tomlSection ?? 'mcp_servers.pr_mc', [
+        `url = "${httpUrl}"`,
+        ...(plan.tomlExtraLines ?? []),
+      ]);
       writeFileSafe(plan.configPath, next);
       results.push({
         client,
         path: plan.configPath,
         status: 'updated',
-        detail: `Registered [mcp_servers.pr_mc] (${httpUrl}).`,
+        detail: `Registered [${plan.tomlSection ?? 'mcp_servers.pr_mc'}] (${httpUrl}).`,
       });
     }
   }
 
   return results;
+}
+
+/** Insert or replace one `[table]` block in a TOML document, leaving every other table untouched. */
+export function upsertTomlTable(existing: string, section: string, lines: string[]): string {
+  const header = `[${section}]`;
+  const body = `${header}\n${lines.join('\n')}\n`;
+  const docLines = existing.replace(/\r\n/g, '\n').split('\n');
+  const start = docLines.findIndex((l) => l.trim() === header);
+  if (start === -1) {
+    const trimmed = existing.replace(/\s+$/, '');
+    return (trimmed ? `${trimmed}\n\n` : '') + body;
+  }
+  let end = start + 1;
+  while (end < docLines.length && !/^\s*\[/.test(docLines[end])) end += 1;
+  const before = docLines.slice(0, start).join('\n');
+  const after = docLines.slice(end).join('\n');
+  return `${before ? `${before}\n` : ''}${body}${after ? `\n${after.replace(/^\n+/, '')}` : ''}`.replace(/\n{3,}/g, '\n\n');
 }

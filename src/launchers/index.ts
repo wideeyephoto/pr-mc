@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { writeFileSafe } from '../core/config.js';
+import { saveConfig, writeFileSafe } from '../core/config.js';
 import type { TelemetryDatabase } from '../core/db.js';
 import { hydrateSetupScript } from '../core/templates.js';
 import type {
@@ -14,6 +14,7 @@ import type {
 } from '../core/types.js';
 import type { GitHubClient } from '../github/client.js';
 import { ensureRoleWorktree } from '../github/worktrees.js';
+import { resolveClientBinary } from './preflight.js';
 
 export interface ConsoleLogLine {
   id: string;
@@ -28,7 +29,15 @@ export interface ConsoleLogLine {
 
 export interface LaunchOutcome {
   launched: boolean;
-  mode: 'managed_subprocess' | 'interactive_terminal' | 'antigravity_api' | 'github_issue' | 'dry_run_artifact';
+  mode:
+    | 'managed_subprocess'
+    | 'interactive_terminal'
+    | 'antigravity_api'
+    | 'github_issue'
+    | 'dry_run_artifact'
+    | 'external_holder';
+  /** True when the launch was attempted and failed (as opposed to a deliberate dry run). */
+  failed?: boolean;
   sessionId?: string;
   pid?: number;
   worktreePath?: string;
@@ -40,6 +49,8 @@ const RATE_LIMIT_RE = /rate.?limit|quota.?exceeded|429\b|overloaded|usage.?limit
 
 export class HybridLauncherSupervisor {
   private readonly processes = new Map<string, ChildProcess>();
+  /** Last time each lease's subprocess wrote any output (in-memory liveness signal). */
+  private readonly lastOutputAt = new Map<string, string>();
   private readonly consoleBuffer: ConsoleLogLine[] = [];
   private readonly listeners = new Set<(line: ConsoleLogLine) => void>();
 
@@ -95,6 +106,10 @@ export class HybridLauncherSupervisor {
         // Ignore broken SSE subscriber
       }
     }
+  }
+
+  public getLastOutputAt(leaseId: string): string | undefined {
+    return this.lastOutputAt.get(leaseId);
   }
 
   public isRunning(repoId: string, role: RoleType): { running: boolean; pid?: number } {
@@ -167,6 +182,18 @@ export class HybridLauncherSupervisor {
     const clientCfg = app.clients[lease.client];
     const mode = params.executionModeOverride ?? clientCfg.executionMode;
 
+    // 0. A role held by an external agent (for example a cloud thread) is never launched locally.
+    if (lease.role === 'migration_owner' && repo.externalMigrationOwner?.enabled) {
+      const msg = `Migration Owner is held externally by ${repo.externalMigrationOwner.label || 'an external agent'}; PR-MC will not start a local agent for it.`;
+      this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', msg);
+      return {
+        launched: false,
+        mode: 'external_holder',
+        promptFilePath: '',
+        detail: msg,
+      };
+    }
+
     // 1. Prepare isolated worktree (or API-only)
     const wt = ensureRoleWorktree(app, repo, lease.role);
     const cwd = wt.path && existsSync(wt.path) ? wt.path : repo.localRepoPath || process.cwd();
@@ -218,13 +245,24 @@ export class HybridLauncherSupervisor {
     }
 
     // Claude / Codex / Grok Build CLI adapters
-    const bin = clientCfg.binaryPath;
-    if (!bin || !existsSync(bin)) {
+    // Re-discover at launch time so programs installed after the server started are found.
+    const bin = resolveClientBinary(app, lease.client);
+    if (bin && bin !== clientCfg.binaryPath) {
+      clientCfg.binaryPath = bin;
+      try {
+        saveConfig(app);
+      } catch {
+        // Non-fatal: the path is still used for this launch
+      }
+      this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', `Found ${lease.client} at ${bin} and saved it to Settings.`);
+    }
+    if (!bin) {
       const msg = `${lease.client} binary not found (configure path in Settings). Hydrated prompt saved at ${promptFilePath}.`;
       this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'stderr', msg);
       return {
         launched: false,
         mode: 'dry_run_artifact',
+        failed: true,
         worktreePath: wt.path,
         promptFilePath,
         detail: msg,
@@ -310,6 +348,7 @@ export class HybridLauncherSupervisor {
     return {
       launched: false,
       mode: 'dry_run_artifact',
+      failed: true,
       worktreePath,
       promptFilePath,
       detail,
@@ -376,6 +415,7 @@ export class HybridLauncherSupervisor {
       return {
         launched: false,
         mode: 'dry_run_artifact',
+        failed: true,
         promptFilePath,
         detail,
       };
@@ -467,10 +507,13 @@ export class HybridLauncherSupervisor {
         ? ['exec', '--workspace', cwd, '--json', '--yolo', '--disable-request-user-input', ...modelArgs, wakePrompt]
         : ['exec', '--prompt-file', promptFilePath, '--workspace', cwd, '--json', '--yolo', '--disable-request-user-input', ...modelArgs];
     } else {
-      // grok.exe
-      args = lease.sessionId
-        ? ['--cwd', cwd, '-c', wakePrompt]
-        : ['--cwd', cwd, wakePrompt];
+      // Grok Build CLI: a bare prompt opens the interactive TUI, which never runs without a terminal.
+      // Use single-turn headless mode with machine-readable output and auto-approved tools.
+      const modelArgs = clientCfg.model ? ['--model', clientCfg.model] : [];
+      const headless = ['--output-format', 'stream-json', '--always-approve', ...modelArgs];
+      args = lease.sessionId && wakeReason
+        ? ['--cwd', cwd, '--resume', lease.sessionId, '--single', wakePrompt, ...headless]
+        : ['--cwd', cwd, '--prompt-file', promptFilePath, ...headless];
     }
 
     const extra = clientCfg.extraArgs ?? [];
@@ -496,6 +539,7 @@ export class HybridLauncherSupervisor {
     let rateLimitHit = false;
 
     const handleChunk = (stream: 'stdout' | 'stderr', buf: Buffer) => {
+      this.lastOutputAt.set(lease.leaseId, new Date().toISOString());
       const lines = buf.toString('utf8').split(/\r?\n/).filter((l) => l.length > 0);
       for (const line of lines) {
         this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, stream, line);
@@ -505,18 +549,21 @@ export class HybridLauncherSupervisor {
           try {
             const parsed = JSON.parse(line) as {
               session_id?: string;
+              sessionId?: string;
               total_cost_usd?: number;
-              usage?: { input_tokens?: number; output_tokens?: number };
+              usage?: { input_tokens?: number; output_tokens?: number; inputTokens?: number; outputTokens?: number };
             };
             const currentLease = this.db.getLease(lease.leaseId);
             if (currentLease) {
               const tokens =
-                (parsed.usage?.input_tokens ?? 0) + (parsed.usage?.output_tokens ?? 0);
+                (parsed.usage?.input_tokens ?? parsed.usage?.inputTokens ?? 0) +
+                (parsed.usage?.output_tokens ?? parsed.usage?.outputTokens ?? 0);
               const cost = parsed.total_cost_usd ?? 0;
-              if (parsed.session_id || tokens > 0 || cost > 0) {
+              const sid = parsed.session_id ?? parsed.sessionId;
+              if (sid || tokens > 0 || cost > 0) {
                 this.db.upsertLease({
                   ...currentLease,
-                  sessionId: parsed.session_id ?? currentLease.sessionId,
+                  sessionId: sid ?? currentLease.sessionId,
                   estimatedTokens: currentLease.estimatedTokens + tokens,
                   estimatedCostUsd: Number((currentLease.estimatedCostUsd + cost).toFixed(4)),
                   lastHeartbeatAt: new Date().toISOString(),

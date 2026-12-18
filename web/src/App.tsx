@@ -155,7 +155,9 @@ export const App: React.FC = () => {
         body: JSON.stringify({ role, client, force }),
       });
       setToast(
-        `${role === 'pr_mc' ? 'PR MC' : 'Migration Owner'} -> ${AGENT_DISPLAY[client].label} (${res.mode}, gen ${res.generation}). ${res.launch?.detail || ''}`,
+        res.rolledBack
+          ? `Switch to ${AGENT_DISPLAY[client].label} rolled back: ${res.rolledBack.reason}${res.rolledBack.restoredClient ? ` ${AGENT_DISPLAY[res.rolledBack.restoredClient as AgentClientId].label} is still in charge.` : ''}`
+          : `${role === 'pr_mc' ? 'PR MC' : 'Migration Owner'} -> ${AGENT_DISPLAY[client].label} (${res.mode}, gen ${res.generation}). ${res.launch?.detail || ''}`,
       );
       await Promise.all([loadOverview(), loadRepoDetail()]);
     } catch (err) {
@@ -246,6 +248,36 @@ export const App: React.FC = () => {
   const repo = repoBundle?.repo;
   const prMc = stats?.roles?.prMc;
   const migOwner = stats?.roles?.migrationOwner;
+  const prMcLiveness = repoBundle?.liveness?.pr_mc;
+  const migLiveness = repoBundle?.liveness?.migration_owner;
+  const externalMig = repo?.externalMigrationOwner?.enabled ? repo.externalMigrationOwner : null;
+
+  const handleToggleExternalMigrationOwner = async () => {
+    if (!selectedRepoId) return;
+    try {
+      if (externalMig) {
+        if (!window.confirm('Release the external hold? After this, clicking an agent below can start a local Migration Owner.')) return;
+        await apiFetch(repoApiBase(selectedRepoId), {
+          method: 'PATCH',
+          body: JSON.stringify({ externalMigrationOwner: { enabled: false, label: externalMig.label } }),
+        });
+        setToast('Migration Owner is no longer marked as held externally.');
+      } else {
+        const label = window.prompt('Who holds the Migration Owner role outside PR-MC?', 'Claude cloud thread');
+        if (!label) return;
+        await apiFetch(repoApiBase(selectedRepoId), {
+          method: 'PATCH',
+          body: JSON.stringify({
+            externalMigrationOwner: { enabled: true, label: label.trim(), setAt: new Date().toISOString() },
+          }),
+        });
+        setToast(`Migration Owner marked as held by ${label.trim()}. PR-MC will not start a local one.`);
+      }
+      await Promise.all([loadOverview(), loadRepoDetail()]);
+    } catch (err) {
+      setToast((err as Error).message);
+    }
+  };
 
   return (
     <div className="app-shell">
@@ -450,7 +482,7 @@ export const App: React.FC = () => {
                     {prMc && (
                       <>
                         <span className="pill mono">{prMc.leaseId}</span>
-                        <span className="pill">Heartbeat: {formatAge(prMc.lastHeartbeatAt || prMc.startedAt)}</span>
+                        <LivenessPill liveness={prMcLiveness} />
                         <button className="btn" onClick={() => handleRotate('pr_mc', false)}>
                           <RotateCw size={13} /> Rotate Now
                         </button>
@@ -500,11 +532,17 @@ export const App: React.FC = () => {
                       <>
                         <span className="pill mono">{migOwner.leaseId}</span>
                         <span className="pill">Applied: {migOwner.migrationsCompleted}/{repo.migrationRotationPolicy.maxMigrationsPerLease}</span>
-                        <button className="btn" onClick={() => handleRotate('migration_owner', false)}>
-                          <RotateCw size={13} /> Rotate Migration Owner
-                        </button>
+                        <LivenessPill liveness={migLiveness} />
+                        {!externalMig && (
+                          <button className="btn" onClick={() => handleRotate('migration_owner', false)}>
+                            <RotateCw size={13} /> Rotate Migration Owner
+                          </button>
+                        )}
                       </>
                     )}
+                    <button className={`btn ${externalMig ? 'btn-success' : ''}`} onClick={handleToggleExternalMigrationOwner}>
+                      {externalMig ? `Held externally: ${externalMig.label}` : 'Held by an external agent?'}
+                    </button>
                   </div>
                 </div>
                 <div className="agent-grid">
@@ -516,6 +554,9 @@ export const App: React.FC = () => {
                       <button
                         key={agent}
                         className={`agent-tile ${cls}`}
+                        disabled={Boolean(externalMig)}
+                        title={externalMig ? `Held externally by ${externalMig.label}. Release the hold to assign a local agent.` : undefined}
+                        style={externalMig ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
                         onClick={() => handleSwitchRole('migration_owner', agent, false)}
                       >
                         <div className="agent-name">
@@ -640,5 +681,28 @@ export const App: React.FC = () => {
         </div>
       )}
     </div>
+  );
+};
+
+const LIVENESS_STYLE: Record<string, { cls: string; label: (l: any) => string }> = {
+  alive: { cls: 'pill-success', label: (l) => `Heartbeat: ${formatAge(l.lastHeartbeatAt || l.lastOutputAt)}` },
+  starting: { cls: 'pill-info', label: () => 'Starting: no check-in yet' },
+  stale: { cls: 'pill-warning', label: (l) => `Last check-in ${formatAge(l.lastHeartbeatAt || l.lastOutputAt)}` },
+  never_checked_in: { cls: 'pill-danger', label: () => 'Never checked in' },
+  never_launched: { cls: 'pill-danger', label: () => 'Not running: never launched' },
+  process_exited: { cls: 'pill-danger', label: () => 'Not running: process exited' },
+  remote: { cls: '', label: () => 'Runs remotely (no local heartbeat)' },
+  external: { cls: 'pill-info', label: () => 'Held externally' },
+  none: { cls: 'pill-danger', label: () => 'Unassigned' },
+};
+
+const LivenessPill: React.FC<{ liveness?: any }> = ({ liveness }) => {
+  if (!liveness) return null;
+  const style = LIVENESS_STYLE[liveness.state] ?? { cls: '', label: () => liveness.state };
+  return (
+    <span className={`pill ${style.cls}`} title={liveness.detail}>
+      {style.label(liveness)}
+      {liveness.processPid ? ` · PID ${liveness.processPid}${liveness.processAlive ? '' : ' (gone)'}` : ''}
+    </span>
   );
 };
