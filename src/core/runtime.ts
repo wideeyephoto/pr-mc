@@ -57,6 +57,8 @@ export class PrMcRuntime {
   /** Lease ids already failed over by the liveness check, and when liveness failovers happened per repo. */
   private readonly livenessHandled = new Set<string>();
   private readonly livenessFailoverTimes = new Map<string, number[]>();
+  /** Recent automatic failovers per repo+role, to stop runaway failover loops. */
+  private readonly failoverTimes = new Map<string, number[]>();
   public tunnelUrl: string | null = null;
 
   constructor(dataDir = defaultDataDir(), githubToken?: string) {
@@ -548,7 +550,38 @@ export class PrMcRuntime {
     });
   }
 
-  public async handleAutoFailover(repo: RepoConfig, role: RoleType, reason: string): Promise<void> {
+  public async handleAutoFailover(staleRepo: RepoConfig, role: RoleType, reason: string): Promise<void> {
+    // Callers (process exit handlers, timers) can hold an old copy of the repo config; always use the live one.
+    const repo = this.findRepo(staleRepo.id) ?? staleRepo;
+    if (repo.writeMode !== 'live') {
+      this.db.recordAuditEvent(repo.id, 'failover_skipped', 'pr-mc:watchdog', `Skipped ${role} failover because the repo is read-only: ${reason}`.slice(0, 600));
+      return;
+    }
+    const loopKey = `${repo.id}:${role}`;
+    const tenMinAgo = Date.now() - 10 * 60_000;
+    const recentFailovers = (this.failoverTimes.get(loopKey) ?? []).filter((t) => t > tenMinAgo);
+    if (recentFailovers.length >= 3) {
+      const findingId = `failover-loop-${repo.id}-${role}`;
+      this.db.upsertAuditFinding({
+        id: findingId,
+        repoId: repo.id,
+        kind: 'agent_not_running',
+        severity: 'critical',
+        title: `${role === 'pr_mc' ? 'PR MC' : 'Migration Owner'} failover loop stopped`,
+        detail: `${recentFailovers.length} automatic failovers in 10 minutes; PR-MC stopped failing over. Last reason: ${reason}`.slice(0, 600),
+        status: 'open',
+        detectedAt: new Date().toISOString(),
+      });
+      this.launchers.killProcess(repo.id, role, `Failover loop stopped: ${reason}`);
+      await this.alerts.dispatch(
+        repo,
+        { repoId: repo.id, event: 'failover', severity: 'critical', title: 'Failover loop stopped', body: reason },
+        findingId,
+      );
+      return;
+    }
+    recentFailovers.push(Date.now());
+    this.failoverTimes.set(loopKey, recentFailovers);
     if (role === 'migration_owner' && repo.externalMigrationOwner?.enabled) {
       this.db.recordAuditEvent(
         repo.id,
@@ -617,7 +650,8 @@ export class PrMcRuntime {
     return excluded.size >= repo.fallbackChain.length ? [] : [...excluded];
   }
 
-  public async wakeActiveRole(repo: RepoConfig, role: RoleType, reason: string): Promise<void> {
+  public async wakeActiveRole(staleRepo: RepoConfig, role: RoleType, reason: string): Promise<void> {
+    const repo = this.findRepo(staleRepo.id) ?? staleRepo;
     const lease = this.db.getCurrentLease(repo.id, role);
     if (!lease || lease.status !== 'active') return;
     const rt = this.db.getRepoRuntime(repo.id);

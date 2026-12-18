@@ -575,7 +575,8 @@ export class HybridLauncherSupervisor {
           }
         }
 
-        if (!rateLimitHit && RATE_LIMIT_RE.test(line)) {
+        // Only stderr counts: agents' normal stdout (JSON events, tool output) often mentions "rate limit".
+        if (!rateLimitHit && stream === 'stderr' && RATE_LIMIT_RE.test(line)) {
           rateLimitHit = true;
           const currentLease = this.db.getLease(lease.leaseId);
           if (currentLease) {
