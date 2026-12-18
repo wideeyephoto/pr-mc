@@ -105,9 +105,13 @@ export function ensureGuardHookScript(dataDir: string): string {
   return hookPath;
 }
 
+function mcpConnectHost(bindAddress: string): string {
+  return bindAddress === '0.0.0.0' || bindAddress === '::' ? '127.0.0.1' : bindAddress;
+}
+
 export function buildMcpInstallPlans(config: AppConfig, repoLocalPath?: string): McpInstallPlanItem[] {
   const home = os.homedir();
-  const httpUrl = `http://${config.bindAddress}:${config.port}/mcp`;
+  const httpUrl = `http://${mcpConnectHost(config.bindAddress)}:${config.port}/mcp`;
   const hookPath = path.join(config.dataDir, 'hooks', 'pr-mc-guard.mjs').replace(/\\/g, '/');
 
   const antigravityPath = path.join(home, '.gemini', 'antigravity', 'mcp_config.json');
@@ -217,7 +221,7 @@ export function applyMcpInstall(
   clients: AgentClientId[],
   options: { installClaudeHooks?: boolean; repoLocalPath?: string } = {},
 ): Array<{ client: AgentClientId; path: string; status: 'updated' | 'skipped'; detail: string }> {
-  const httpUrl = `http://${config.bindAddress}:${config.port}/mcp`;
+  const httpUrl = `http://${mcpConnectHost(config.bindAddress)}:${config.port}/mcp`;
   const plans = buildMcpInstallPlans(config, options.repoLocalPath);
   const results: Array<{ client: AgentClientId; path: string; status: 'updated' | 'skipped'; detail: string }> = [];
 

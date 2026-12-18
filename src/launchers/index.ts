@@ -173,7 +173,8 @@ export class HybridLauncherSupervisor {
 
     // 2. Hydrate prompt-injection-safe setup/wake script
     const rt = this.db.getRepoRuntime(repo.id);
-    const mcpEndpoint = `http://${app.bindAddress}:${app.port}/mcp`;
+    const mcpHost = app.bindAddress === '0.0.0.0' || app.bindAddress === '::' ? '127.0.0.1' : app.bindAddress;
+    const mcpEndpoint = `http://${mcpHost}:${app.port}/mcp`;
     const promptText = hydrateSetupScript({
       repo,
       role: lease.role,

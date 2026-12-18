@@ -412,6 +412,12 @@ export class PrMcRuntime {
     }
   }
 
+  public getMcpHost(): string {
+    return this.config.bindAddress === '0.0.0.0' || this.config.bindAddress === '::'
+      ? '127.0.0.1'
+      : this.config.bindAddress;
+  }
+
   public getOverview() {
     return {
       hostId: this.config.hostId,
@@ -422,7 +428,7 @@ export class PrMcRuntime {
       tunnelUrl: this.tunnelUrl,
       tunnelEnabled: this.config.tunnelEnabled,
       tunnelReadOnly: this.config.tunnelReadOnly,
-      mcpUrl: `http://${this.config.bindAddress}:${this.config.port}/mcp`,
+      mcpUrl: `http://${this.getMcpHost()}:${this.config.port}/mcp`,
       clients: this.config.clients,
       repos: this.config.repos.map((r) => computeOverviewCard(this.db, r)),
     };

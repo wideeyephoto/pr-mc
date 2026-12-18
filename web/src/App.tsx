@@ -48,6 +48,9 @@ export const App: React.FC = () => {
   const [messages, setMessages] = useState<any[]>([]);
   const [auditEvents, setAuditEvents] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [needsAuth, setNeedsAuth] = useState(false);
+  const [authInput, setAuthInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -62,14 +65,43 @@ export const App: React.FC = () => {
   }, [theme]);
 
   const loadOverview = useCallback(async () => {
-    const ov = await apiFetch<any>('/api/overview');
-    setOverview(ov);
-    setSelectedRepoId((prev) => {
-      if (prev && ov.repos.some((r: any) => r.repoId === prev)) return prev;
-      return ov.repos[0]?.repoId ?? null;
-    });
-    setLoading(false);
+    try {
+      const ov = await apiFetch<any>('/api/overview');
+      setNeedsAuth(false);
+      setOverview(ov);
+      setSelectedRepoId((prev) => {
+        if (prev && ov.repos.some((r: any) => r.repoId === prev)) return prev;
+        return ov.repos[0]?.repoId ?? null;
+      });
+    } catch (err) {
+      if (/authentication required/i.test((err as Error).message)) {
+        setNeedsAuth(true);
+      } else {
+        setToast((err as Error).message);
+      }
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  const handleRemoteLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const val = authInput.trim();
+    if (!val) return;
+    try {
+      await apiFetch('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify(val.length >= 24 ? { token: val } : { pin: val }),
+      });
+      setAuthInput('');
+      setNeedsAuth(false);
+      setLoading(true);
+      await loadOverview();
+    } catch (err) {
+      setAuthError((err as Error).message);
+    }
+  };
 
   const loadRepoDetail = useCallback(async () => {
     if (!selectedRepoId) return;
@@ -291,7 +323,32 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {loading ? (
+        {needsAuth ? (
+          <div className="card" style={{ maxWidth: 460, margin: '48px auto' }}>
+            <div className="card-header">
+              <div>
+                <h2 className="card-title"><Shield size={18} /> Sign In to PR-MC</h2>
+                <p className="card-subtitle">Enter your remote PIN or access token to connect from this device.</p>
+              </div>
+            </div>
+            {authError && <div className="banner banner-danger" style={{ marginBottom: 12, fontSize: 13 }}>{authError}</div>}
+            <form onSubmit={handleRemoteLogin}>
+              <div className="form-row">
+                <label>PIN or Access Token</label>
+                <input
+                  className="input"
+                  type="password"
+                  value={authInput}
+                  onChange={(e) => setAuthInput(e.target.value)}
+                  placeholder="Enter PIN or bearer token"
+                />
+              </div>
+              <button className="btn btn-primary" type="submit" disabled={!authInput.trim()}>
+                Sign In
+              </button>
+            </form>
+          </div>
+        ) : loading ? (
           <div className="card">Loading PR-MC control plane...</div>
         ) : viewWall || !selectedRepoId ? (
           /* All-Repos Overview Wall */

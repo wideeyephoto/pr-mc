@@ -20,13 +20,31 @@ const MIME_TYPES: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
+function isPrivateLanAddress(addr: string): boolean {
+  const clean = addr.replace(/^::ffff:/, '');
+  if (clean === '127.0.0.1' || clean === '::1') return true;
+  if (/^10\./.test(clean)) return true;
+  if (/^192\.168\./.test(clean)) return true;
+  const m172 = clean.match(/^172\.(\d+)\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  return false;
+}
+
+function isTunnelRequest(req: IncomingMessage): boolean {
+  return Boolean(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']);
+}
+
 function isLocalhostRequest(req: IncomingMessage): boolean {
   const host = (req.headers.host || '').toLowerCase();
-  const forwarded = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'];
-  if (forwarded) return false;
+  if (isTunnelRequest(req)) return false;
   const addr = req.socket.remoteAddress || '';
   const isLoopback = addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
   return isLoopback && (host.startsWith('localhost') || host.startsWith('127.0.0.1'));
+}
+
+function isPrivateLanRequest(req: IncomingMessage): boolean {
+  if (isTunnelRequest(req)) return false;
+  return isPrivateLanAddress(req.socket.remoteAddress || '');
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -87,6 +105,23 @@ export function createPrMcHttpServer(runtime: PrMcRuntime): http.Server {
       const pathname = url.pathname;
       const method = req.method || 'GET';
       const local = isLocalhostRequest(req);
+      const fromTunnel = isTunnelRequest(req);
+      const fromPrivateLan = isPrivateLanRequest(req);
+
+      // One-click shortcut token sign-in (/?token=<bearer>) -> sets HttpOnly cookie and strips token from URL
+      if (pathname === '/' && method === 'GET') {
+        const queryToken = url.searchParams.get('token');
+        if (queryToken && runtime.config.tunnelBearerToken && queryToken === runtime.config.tunnelBearerToken) {
+          const sid = crypto.randomBytes(24).toString('hex');
+          activeSessions.add(sid);
+          res.writeHead(302, {
+            Location: '/',
+            'Set-Cookie': `pr_mc_session=${sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`,
+          });
+          res.end();
+          return;
+        }
+      }
 
       // Remote login endpoint (PIN or bearer token -> sets HttpOnly session cookie)
       if (pathname === '/api/auth/login' && method === 'POST') {
@@ -127,8 +162,12 @@ export function createPrMcHttpServer(runtime: PrMcRuntime): http.Server {
         if (!local && !isAuthorizedRemote(req)) {
           return sendJson(res, 401, { error: 'Remote authentication required.', requiresLogin: true });
         }
-        if (!local && runtime.config.tunnelReadOnly && method !== 'GET') {
+        // Public Cloudflare Tunnel enforces tunnelReadOnly; authenticated private LAN laptops get full control
+        if (fromTunnel && runtime.config.tunnelReadOnly && method !== 'GET') {
           return sendJson(res, 403, { error: 'Remote tunnel is in Read-Only mode. Mutations must be performed locally or with Read-Only Tunnel disabled.' });
+        }
+        if (!local && !fromPrivateLan && !fromTunnel && runtime.config.tunnelReadOnly && method !== 'GET') {
+          return sendJson(res, 403, { error: 'Remote access is in Read-Only mode.' });
         }
       }
 
@@ -339,7 +378,7 @@ export function createPrMcHttpServer(runtime: PrMcRuntime): http.Server {
             lease,
             mainSha: runtime.db.getRepoRuntime(repo.id).mainSha,
             autopilotEnabled: runtime.db.getRepoRuntime(repo.id).autopilotEnabled,
-            mcpEndpoint: `http://${runtime.config.bindAddress}:${runtime.config.port}/mcp`,
+            mcpEndpoint: `http://${runtime.getMcpHost()}:${runtime.config.port}/mcp`,
             openPrs: runtime.db.listPrSnapshots(repo.id, 'open'),
             migrations: runtime.db.listMigrations(repo.id, 100),
             wakeReason: 'preview',
