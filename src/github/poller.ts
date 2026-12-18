@@ -1,10 +1,13 @@
+import { mirrorStatePath, writeFileSafe } from '../core/config.js';
 import type { CiJobRunRecord, TelemetryDatabase } from '../core/db.js';
 import type {
   AgentClientId,
+  CanonicalRolesFile,
   MigrationRecord,
   PullRequestSnapshot,
   ReleaseRecord,
   RepoConfig,
+  RoleLease,
   TaskClaimItem,
 } from '../core/types.js';
 import type { GitHubClient } from './client.js';
@@ -179,7 +182,119 @@ export class GitHubPoller {
   constructor(
     private readonly github: GitHubClient,
     private readonly db: TelemetryDatabase,
+    private readonly dataDir?: string,
   ) {}
+
+  /**
+   * Reconciles a newer remote `roles.json` from the `pr-mc/state` GitHub branch into
+   * local SQLite and the local mirror file so multiple workstations (e.g. desktop + laptop)
+   * stay in sync automatically without double-spawning.
+   */
+  public reconcileRemoteRoles(repo: RepoConfig, remote: CanonicalRolesFile, remoteSha?: string): boolean {
+    const rt = this.db.getRepoRuntime(repo.id);
+    if (remote.generation < rt.generation) return false;
+    if (remote.generation === rt.generation && remoteSha && remoteSha === rt.stateBranchSha) {
+      return false;
+    }
+
+    const now = new Date().toISOString();
+    const syncLease = (
+      role: 'pr_mc' | 'migration_owner',
+      remoteRole: CanonicalRolesFile['prMc'] | CanonicalRolesFile['migrationOwner'],
+    ) => {
+      const local = this.db.getCurrentLease(repo.id, role);
+      if (!remoteRole) {
+        if (local && remote.generation > local.generation) {
+          this.db.upsertLease({
+            ...local,
+            status: 'retired',
+            endedAt: now,
+            handoffSummary: local.handoffSummary || `Superseded by remote gen ${remote.generation}`,
+          });
+        }
+        return;
+      }
+
+      if (local && local.leaseId !== remoteRole.leaseId) {
+        this.db.upsertLease({
+          ...local,
+          status: 'retired',
+          endedAt: now,
+          handoffSummary:
+            local.handoffSummary ||
+            `Superseded by ${remoteRole.client} (${remoteRole.leaseId}) from ${remote.activeHostName}`,
+        });
+      }
+
+      const existing = this.db.getLease(remoteRole.leaseId);
+      const merged: RoleLease = {
+        leaseId: remoteRole.leaseId,
+        repoId: repo.id,
+        role,
+        client: remoteRole.client,
+        status: remoteRole.status,
+        generation: remote.generation,
+        sessionId: remoteRole.sessionId ?? existing?.sessionId,
+        processPid: existing?.processPid,
+        worktreePath: existing?.worktreePath,
+        startedAt: remoteRole.startedAt,
+        endedAt: existing?.endedAt,
+        lastHeartbeatAt: remoteRole.lastHeartbeatAt ?? existing?.lastHeartbeatAt,
+        lastActionAt: existing?.lastActionAt,
+        activePrNumber: existing?.activePrNumber,
+        pendingSuccessor: remoteRole.pendingSuccessor,
+        pendingReason: existing?.pendingReason,
+        releasesCompleted:
+          role === 'pr_mc' && 'releasesCompleted' in remoteRole
+            ? Math.max(existing?.releasesCompleted ?? 0, remoteRole.releasesCompleted)
+            : existing?.releasesCompleted ?? 0,
+        migrationsCompleted:
+          role === 'migration_owner' && 'migrationsCompleted' in remoteRole
+            ? Math.max(existing?.migrationsCompleted ?? 0, remoteRole.migrationsCompleted)
+            : existing?.migrationsCompleted ?? 0,
+        dynamicTarget:
+          role === 'pr_mc' && 'dynamicTarget' in remoteRole
+            ? remoteRole.dynamicTarget
+            : existing?.dynamicTarget ?? repo.migrationRotationPolicy.maxMigrationsPerLease,
+        frictionScore: existing?.frictionScore ?? 0,
+        quotaWarning: existing?.quotaWarning ?? false,
+        openingBookendAt:
+          role === 'migration_owner' && 'openingBookendAt' in remoteRole
+            ? remoteRole.openingBookendAt ?? existing?.openingBookendAt
+            : existing?.openingBookendAt,
+        closingBookendAt:
+          role === 'migration_owner' && 'closingBookendAt' in remoteRole
+            ? remoteRole.closingBookendAt ?? existing?.closingBookendAt
+            : existing?.closingBookendAt,
+        lastDriftCount: existing?.lastDriftCount,
+        estimatedTokens: existing?.estimatedTokens ?? 0,
+        estimatedCostUsd: existing?.estimatedCostUsd ?? 0,
+        handoffSummary: existing?.handoffSummary,
+      };
+      this.db.upsertLease(merged);
+    };
+
+    syncLease('pr_mc', remote.prMc);
+    syncLease('migration_owner', remote.migrationOwner);
+
+    this.db.upsertRepoRuntime({
+      ...rt,
+      generation: remote.generation,
+      stateBranchSha: remoteSha ?? rt.stateBranchSha,
+      activeHostId: remote.activeHostId,
+      activeHostName: remote.activeHostName,
+      hostHeartbeatAt: remote.hostHeartbeatAt,
+    });
+
+    if (this.dataDir) {
+      const json = JSON.stringify(remote, null, 2) + '\n';
+      writeFileSafe(mirrorStatePath(this.dataDir, repo.id), json);
+      if (repo.preset.localMirrorPath) {
+        writeFileSafe(repo.preset.localMirrorPath, json);
+      }
+    }
+    return true;
+  }
 
   public async syncRepo(repo: RepoConfig, opts: { forceBackfill?: boolean } = {}): Promise<WakeSignal[]> {
     const wakes: WakeSignal[] = [];
@@ -373,29 +488,48 @@ export class GitHubPoller {
         }
       }
 
+      // 3b. Pull canonical roles.json from pr-mc/state branch so multi-machine installs stay synced
+      try {
+        const rolesRes = await this.github.request<{ content: string; sha: string }>(
+          `repos/${repo.owner}/${repo.name}/contents/roles.json?ref=${encodeURIComponent(repo.preset.stateBranch)}`,
+          { useEtag: true },
+        );
+        if (rolesRes.status === 200 && rolesRes.data?.content) {
+          const decoded = Buffer.from(rolesRes.data.content, 'base64').toString('utf8');
+          const remoteRoles = JSON.parse(decoded) as CanonicalRolesFile;
+          if (remoteRoles && typeof remoteRoles.generation === 'number') {
+            this.reconcileRemoteRoles(repo, remoteRoles, rolesRes.data.sha);
+          }
+        }
+      } catch {
+        // State branch may not exist yet on newly connected repos
+      }
+
       // 4. Historical 30d merged PR backfill (on first sync or every 15 minutes)
+      const latestRt = this.db.getRepoRuntime(repo.id);
       const needsBackfill =
         opts.forceBackfill ||
-        !rt.lastBackfillAt ||
-        Date.now() - Date.parse(rt.lastBackfillAt) > 15 * 60_000;
+        !latestRt.lastBackfillAt ||
+        Date.now() - Date.parse(latestRt.lastBackfillAt) > 15 * 60_000;
 
-      let lastBackfillAt = rt.lastBackfillAt;
+      let lastBackfillAt = latestRt.lastBackfillAt;
       if (needsBackfill) {
-        const migWakes = await this.backfillMergedAndCi(repo, !rt.lastBackfillAt ? 100 : 30);
+        const migWakes = await this.backfillMergedAndCi(repo, !latestRt.lastBackfillAt ? 100 : 30);
         wakes.push(...migWakes);
         lastBackfillAt = now;
       }
 
+      const finalRt = this.db.getRepoRuntime(repo.id);
       this.db.upsertRepoRuntime({
-        ...rt,
-        mainSha: mainSha ?? rt.mainSha,
+        ...finalRt,
+        mainSha: mainSha ?? finalRt.mainSha,
         autopilotEnabled,
         lastSyncAt: now,
         lastSyncError: undefined,
         lastBackfillAt,
-        rateLimitRemaining: this.github.lastRateLimit?.remaining ?? rt.rateLimitRemaining,
-        rateLimitLimit: this.github.lastRateLimit?.limit ?? rt.rateLimitLimit,
-        rateLimitResetAt: this.github.lastRateLimit?.resetAt ?? rt.rateLimitResetAt,
+        rateLimitRemaining: this.github.lastRateLimit?.remaining ?? finalRt.rateLimitRemaining,
+        rateLimitLimit: this.github.lastRateLimit?.limit ?? finalRt.rateLimitLimit,
+        rateLimitResetAt: this.github.lastRateLimit?.resetAt ?? finalRt.rateLimitResetAt,
         claims,
       });
 

@@ -57,7 +57,7 @@ export class PrMcRuntime {
     this.github = new GitHubClient(githubToken);
     this.stateMachine = new RoleStateMachine(this.db, () => this.config);
     this.stateSync = new DualWriteStateSync(this.github, this.db, this.config.dataDir);
-    this.poller = new GitHubPoller(this.github, this.db);
+    this.poller = new GitHubPoller(this.github, this.db, this.config.dataDir);
     this.alerts = new AlertDispatcher(() => this.config);
 
     this.bus = new CrossAgentMessageBus(this.db, this.github, (repoId, role, reason) => {

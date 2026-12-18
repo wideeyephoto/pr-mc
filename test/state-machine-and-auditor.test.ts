@@ -4,7 +4,9 @@ import { ContinuousQueueAuditor } from '../src/core/auditor.js';
 import { createDefaultRepoConfig, defaultClientConfigs } from '../src/core/config.js';
 import { TelemetryDatabase } from '../src/core/db.js';
 import { RoleStateMachine } from '../src/core/state-machine.js';
-import type { AppConfig, PullRequestSnapshot } from '../src/core/types.js';
+import type { AppConfig, CanonicalRolesFile, PullRequestSnapshot } from '../src/core/types.js';
+import { GitHubClient } from '../src/github/client.js';
+import { GitHubPoller } from '../src/github/poller.js';
 
 function makeAppConfig(): AppConfig {
   return {
@@ -146,6 +148,56 @@ describe('RoleStateMachine & ContinuousQueueAuditor', () => {
     // Failover walks fallback chain from claude -> codex
     const fo = sm.triggerFailover({ repo, role: 'pr_mc', reason: failoverReasons[0] });
     expect(fo.newLease.client).toBe('codex');
+    db.close();
+  });
+
+  it('reconciles newer remote pr-mc/state roles.json across desktop and laptop machines', () => {
+    const db = new TelemetryDatabase(':memory:');
+    const app = makeAppConfig();
+    const repo = createDefaultRepoConfig('acme', 'shop');
+    const sm = new RoleStateMachine(db, () => app);
+    const poller = new GitHubPoller(new GitHubClient('fake-token'), db);
+
+    const localFirst = sm.switchRole({ repo, role: 'pr_mc', client: 'claude', actor: 'desktop', reason: 'gen 1' });
+    expect(localFirst.generation).toBe(1);
+
+    const remoteFromLaptop: CanonicalRolesFile = {
+      schemaVersion: 1,
+      repo: repo.id,
+      generation: 2,
+      activeHostId: 'laptop-host-id',
+      activeHostName: 'LUX_Laptop',
+      hostHeartbeatAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      updatedBy: 'operator:ui',
+      reason: 'Switched from laptop',
+      separationOfDuties: true,
+      autopilotAssist: { enabled: true },
+      prMc: {
+        client: 'grok',
+        leaseId: 'pr_mc-grok-remote2',
+        status: 'active',
+        startedAt: new Date().toISOString(),
+        releasesCompleted: 3,
+        dynamicTarget: 28,
+        fallbackChain: ['claude', 'codex', 'antigravity', 'grok', 'github'],
+      },
+      migrationOwner: {
+        client: 'codex',
+        leaseId: 'migration_owner-codex-remote2',
+        status: 'active',
+        startedAt: new Date().toISOString(),
+        migrationsCompleted: 1,
+      },
+    };
+
+    const changed = poller.reconcileRemoteRoles(repo, remoteFromLaptop, 'sha-gen-2');
+    expect(changed).toBe(true);
+    expect(db.getCurrentLease(repo.id, 'pr_mc')?.client).toBe('grok');
+    expect(db.getCurrentLease(repo.id, 'pr_mc')?.releasesCompleted).toBe(3);
+    expect(db.getCurrentLease(repo.id, 'migration_owner')?.client).toBe('codex');
+    expect(db.getLease(localFirst.activeLease.leaseId)?.status).toBe('retired');
+    expect(db.getRepoRuntime(repo.id).activeHostName).toBe('LUX_Laptop');
     db.close();
   });
 });
