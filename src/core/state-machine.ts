@@ -201,6 +201,64 @@ export class RoleStateMachine {
     };
   }
 
+  /**
+   * Undo an immediate switch whose launch failed, so the dashboard never shows an
+   * "active" lease that nobody is running. The previous holder (if any) is restored.
+   */
+  public rollbackFailedLaunch(params: {
+    repo: RepoConfig;
+    role: RoleType;
+    failedLease: RoleLease;
+    previousLease: RoleLease | null;
+    reason: string;
+    actor: string;
+  }): { restoredLease: RoleLease | null; generation: number } {
+    const { repo, role, failedLease, previousLease, reason, actor } = params;
+    const now = new Date().toISOString();
+    const current = this.db.getLease(failedLease.leaseId) ?? failedLease;
+    this.db.upsertLease({
+      ...current,
+      status: 'revoked',
+      endedAt: now,
+      handoffSummary: `Launch failed, switch rolled back: ${reason}`.slice(0, 500),
+    });
+
+    const generation = this.nextGeneration(repo.id);
+    let restoredLease: RoleLease | null = null;
+    if (previousLease && (previousLease.status === 'active' || previousLease.status === 'draining')) {
+      restoredLease = {
+        ...previousLease,
+        status: 'active',
+        generation,
+        endedAt: undefined,
+        pendingSuccessor: undefined,
+        pendingReason: undefined,
+        handoffSummary: undefined,
+      };
+      this.db.upsertLease(restoredLease);
+      this.db.insertMessage({
+        id: crypto.randomUUID(),
+        repoId: repo.id,
+        fromAgent: actor,
+        toRole: role,
+        toClient: previousLease.client,
+        kind: 'directive',
+        subject: `Switch to ${failedLease.client} failed; you remain active`,
+        body: `The switch of ${role} to ${failedLease.client} was rolled back because the launch failed (${reason.slice(0, 200)}). Lease ${previousLease.leaseId} is active again.`,
+        createdAt: now,
+      });
+    }
+
+    this.db.recordAuditEvent(
+      repo.id,
+      'role_switch_rolled_back',
+      actor,
+      `Rolled back ${role} switch to ${failedLease.client}: ${reason}${restoredLease ? ` (restored ${restoredLease.client}, lease ${restoredLease.leaseId})` : ' (no previous holder to restore)'}`.slice(0, 600),
+      { failedLeaseId: failedLease.leaseId, restoredLeaseId: restoredLease?.leaseId, generation },
+    );
+    return { restoredLease, generation };
+  }
+
   public submitHandoff(params: {
     repo: RepoConfig;
     role: RoleType;

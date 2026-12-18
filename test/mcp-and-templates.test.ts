@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
@@ -10,6 +13,7 @@ import type { AppConfig } from '../src/core/types.js';
 import { GitHubClient } from '../src/github/client.js';
 import { DualWriteStateSync } from '../src/github/state-sync.js';
 import { CrossAgentMessageBus } from '../src/mcp/message-bus.js';
+import { buildMcpInstallPlans } from '../src/mcp/installer.js';
 import { createPrMcMcpServer } from '../src/mcp/server.js';
 
 describe('MCP Server, Cross-Agent Bus & Prompt-Injection-Safe Templates', () => {
@@ -77,7 +81,7 @@ describe('MCP Server, Cross-Agent Bus & Prompt-Injection-Safe Templates', () => 
   });
 
   it('executes MCP tools end-to-end across switch, record_release, inbox, and stats', async () => {
-    const dataDir = 'W:/Antigravity/scratch/pr-mc-mcp-test';
+    const dataDir = mkdtempSync(path.join(os.tmpdir(), 'pr-mc-mcp-test-'));
     const db = new TelemetryDatabase(':memory:');
     const repo = createDefaultRepoConfig('acme', 'shop', { writeMode: 'read_only' });
     const app: AppConfig = {
@@ -86,7 +90,7 @@ describe('MCP Server, Cross-Agent Bus & Prompt-Injection-Safe Templates', () => 
       hostName: 'TEST-PC',
       port: 4317,
       bindAddress: '127.0.0.1',
-      worktreeRoot: 'W:/pr-mc-worktrees',
+      worktreeRoot: path.join(dataDir, 'worktrees'),
       dataDir,
       tunnelEnabled: false,
       tunnelReadOnly: true,
@@ -115,67 +119,79 @@ describe('MCP Server, Cross-Agent Bus & Prompt-Injection-Safe Templates', () => 
     const client = new Client({ name: 'test-agent', version: '1.0.0' });
     await client.connect(clientTransport);
 
-    // 1. Check control state
-    const stateRes = await client.callTool({ name: 'get_control_state', arguments: { repo: repo.id } });
-    const stateJson = JSON.parse((stateRes.content as Array<{ text: string }>)[0].text);
-    expect(stateJson.prMc.client).toBe('grok');
-    expect(stateJson.prMc.leaseId).toBe(sw.activeLease.leaseId);
+    try {
+      // 1. Check control state
+      const stateRes = await client.callTool({ name: 'get_control_state', arguments: { repo: repo.id } });
+      const stateJson = JSON.parse((stateRes.content as Array<{ text: string }>)[0].text);
+      expect(stateJson.prMc.client).toBe('grok');
+      expect(stateJson.prMc.leaseId).toBe(sw.activeLease.leaseId);
 
-    // 2. Check authority -> proceed for grok, stand_down for claude
-    const okAuth = await client.callTool({
-      name: 'check_authority',
-      arguments: { repo: repo.id, role: 'pr_mc', lease_id: sw.activeLease.leaseId, pr_number: 10 },
-    });
-    expect(JSON.parse((okAuth.content as Array<{ text: string }>)[0].text).action).toBe('proceed');
+      // 2. Check authority -> proceed for grok, stand_down for claude
+      const okAuth = await client.callTool({
+        name: 'check_authority',
+        arguments: { repo: repo.id, role: 'pr_mc', lease_id: sw.activeLease.leaseId, pr_number: 10 },
+      });
+      expect(JSON.parse((okAuth.content as Array<{ text: string }>)[0].text).action).toBe('proceed');
 
-    const badAuth = await client.callTool({
-      name: 'check_authority',
-      arguments: { repo: repo.id, role: 'pr_mc', client: 'claude', pr_number: 10 },
-    });
-    expect(JSON.parse((badAuth.content as Array<{ text: string }>)[0].text).action).toBe('stand_down');
+      const badAuth = await client.callTool({
+        name: 'check_authority',
+        arguments: { repo: repo.id, role: 'pr_mc', client: 'claude', pr_number: 10 },
+      });
+      expect(JSON.parse((badAuth.content as Array<{ text: string }>)[0].text).action).toBe('stand_down');
 
-    // 3. Record release + verify stats leaderboard
-    const recRes = await client.callTool({
-      name: 'record_release',
-      arguments: {
-        repo: repo.id,
-        lease_id: sw.activeLease.leaseId,
-        pr_number: 10,
-        head_sha: 'abcdef1234567',
-        cycle_minutes: 8,
-        ci_minutes_used: 12,
-      },
-    });
-    expect(JSON.parse((recRes.content as Array<{ text: string }>)[0].text).recorded).toBe(true);
+      // 3. Record release + verify stats leaderboard
+      const recRes = await client.callTool({
+        name: 'record_release',
+        arguments: {
+          repo: repo.id,
+          lease_id: sw.activeLease.leaseId,
+          pr_number: 10,
+          head_sha: 'abcdef1234567',
+          cycle_minutes: 8,
+          ci_minutes_used: 12,
+        },
+      });
+      expect(JSON.parse((recRes.content as Array<{ text: string }>)[0].text).recorded).toBe(true);
 
-    // 4. Cross-agent message send & read
-    await client.callTool({
-      name: 'send_agent_message',
-      arguments: {
-        repo: repo.id,
-        from_agent: 'claude-worker',
-        to_role: 'pr_mc',
-        subject: 'PR #11 ready',
-        body: 'All checks passed.',
-        pr_number: 11,
-      },
-    });
-    const inbox = await client.callTool({
-      name: 'read_agent_inbox',
-      arguments: { repo: repo.id, role: 'pr_mc', unread_only: true },
-    });
-    const inboxJson = JSON.parse((inbox.content as Array<{ text: string }>)[0].text);
-    expect(inboxJson.count).toBeGreaterThanOrEqual(1);
-    expect(inboxJson.messages.some((m: { subject: string }) => m.subject === 'PR #11 ready')).toBe(true);
+      // 4. Cross-agent message send & read
+      await client.callTool({
+        name: 'send_agent_message',
+        arguments: {
+          repo: repo.id,
+          from_agent: 'claude-worker',
+          to_role: 'pr_mc',
+          subject: 'PR #11 ready',
+          body: 'All checks passed.',
+          pr_number: 11,
+        },
+      });
+      const inbox = await client.callTool({
+        name: 'read_agent_inbox',
+        arguments: { repo: repo.id, role: 'pr_mc', unread_only: true },
+      });
+      const inboxJson = JSON.parse((inbox.content as Array<{ text: string }>)[0].text);
+      expect(inboxJson.count).toBeGreaterThanOrEqual(1);
+      expect(inboxJson.messages.some((m: { subject: string }) => m.subject === 'PR #11 ready')).toBe(true);
 
-    // 5. Full stats aggregation
-    const stats = computeRepoFullStats(db, repo, '7d');
-    const grokRow = stats.leaderboard.find((r) => r.client === 'grok');
-    expect(grokRow?.merges).toBe(1);
-    expect(stats.costAndResources.totalCiMinutesInWindow).toBe(12);
+      // 5. Full stats aggregation
+      const stats = computeRepoFullStats(db, repo, '7d');
+      const grokRow = stats.leaderboard.find((r) => r.client === 'grok');
+      expect(grokRow?.merges).toBe(1);
+      expect(stats.leaderboard.some((r) => r.client === 'muse')).toBe(true);
+      expect(stats.costAndResources.totalCiMinutesInWindow).toBe(12);
 
-    await client.close();
-    await server.close();
-    db.close();
+      // 6. Muse MCP install plan uses streamable-http under ~/.config/muse/settings.json
+      const musePlan = buildMcpInstallPlans(app).find((p) => p.client === 'muse');
+      expect(musePlan?.configPath).toMatch(/\.config[\\/]muse[\\/]settings\.json$/);
+      expect(JSON.parse(musePlan!.preview).mcpServers['pr-mc']).toEqual({
+        type: 'streamable-http',
+        url: 'http://127.0.0.1:4317/mcp',
+      });
+    } finally {
+      await client.close();
+      await server.close();
+      db.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AlertDispatcher } from '../src/core/alerts.js';
 import { ContinuousQueueAuditor } from '../src/core/auditor.js';
@@ -15,8 +17,8 @@ function makeAppConfig(): AppConfig {
     hostName: 'TEST-PC',
     port: 4317,
     bindAddress: '127.0.0.1',
-    worktreeRoot: 'W:/pr-mc-worktrees',
-    dataDir: 'W:/Antigravity/scratch/pr-mc-test',
+    worktreeRoot: path.join(os.tmpdir(), 'pr-mc-test-worktrees'),
+    dataDir: path.join(os.tmpdir(), 'pr-mc-test'),
     tunnelEnabled: false,
     tunnelReadOnly: true,
     desktopToasts: false,

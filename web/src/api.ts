@@ -1,12 +1,13 @@
-export type AgentClientId = 'antigravity' | 'codex' | 'claude' | 'grok' | 'github';
+export type AgentClientId = 'antigravity' | 'codex' | 'claude' | 'muse' | 'grok' | 'github';
 export type RoleType = 'pr_mc' | 'migration_owner';
 
-export const ALL_AGENTS: AgentClientId[] = ['antigravity', 'codex', 'claude', 'grok', 'github'];
+export const ALL_AGENTS: AgentClientId[] = ['antigravity', 'codex', 'claude', 'muse', 'grok', 'github'];
 
 export const AGENT_DISPLAY: Record<AgentClientId, { label: string; tagline: string }> = {
   antigravity: { label: 'Antigravity', tagline: 'Local Conversations API + MCP' },
   codex: { label: 'Codex', tagline: 'Codex CLI Resume + MCP' },
   claude: { label: 'Claude', tagline: 'Claude Code CLI + Guard Hooks' },
+  muse: { label: 'Muse', tagline: 'Muse Code CLI + Streamable HTTP MCP' },
   grok: { label: 'Grok', tagline: 'xAI Grok Build CLI + MCP' },
   github: { label: 'GitHub Agents', tagline: 'Copilot Coding Agent + State Branch' },
 };

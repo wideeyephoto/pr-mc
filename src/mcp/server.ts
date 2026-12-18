@@ -11,7 +11,7 @@ import type { AgentClientId, AppConfig, RepoConfig, RoleType } from '../core/typ
 import type { DualWriteStateSync } from '../github/state-sync.js';
 import type { CrossAgentMessageBus } from './message-bus.js';
 
-const AgentEnum = z.enum(['antigravity', 'codex', 'claude', 'grok', 'github']);
+const AgentEnum = z.enum(['antigravity', 'codex', 'claude', 'muse', 'grok', 'github']);
 const RoleEnum = z.enum(['pr_mc', 'migration_owner']);
 
 export interface McpRuntimeContext {
@@ -357,7 +357,7 @@ export function createPrMcMcpServer(ctx: McpRuntimeContext): McpServer {
   // 8. send_agent_message
   server.tool(
     'send_agent_message',
-    'Send a cross-vendor message between Antigravity, Codex, Claude, Grok, and GitHub Agents through the PR-MC bus.',
+    'Send a cross-vendor message between Antigravity, Codex, Claude, Muse, Grok, and GitHub Agents through the PR-MC bus.',
     {
       repo: z.string().optional(),
       from_agent: z.string(),
