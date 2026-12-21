@@ -3,6 +3,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { saveConfig, writeFileSafe } from '../core/config.js';
 import type { TelemetryDatabase } from '../core/db.js';
+import { externalHolder, roleLabel } from '../core/external.js';
 import { hydrateSetupScript } from '../core/templates.js';
 import type {
   AgentClientId,
@@ -183,8 +184,9 @@ export class HybridLauncherSupervisor {
     const mode = params.executionModeOverride ?? clientCfg.executionMode;
 
     // 0. A role held by an external agent (for example a cloud thread) is never launched locally.
-    if (lease.role === 'migration_owner' && repo.externalMigrationOwner?.enabled) {
-      const msg = `Migration Owner is held externally by ${repo.externalMigrationOwner.label || 'an external agent'}; PR-MC will not start a local agent for it.`;
+    const external = externalHolder(repo, lease.role);
+    if (external) {
+      const msg = `${roleLabel(lease.role)} is held externally by ${external.label || 'an external agent'}; PR-MC will not start a local agent for it.`;
       this.appendLog(repo.id, lease.role, lease.client, lease.leaseId, 'system', msg);
       return {
         launched: false,

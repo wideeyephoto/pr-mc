@@ -12,6 +12,7 @@ import {
   saveConfig,
 } from './config.js';
 import { TelemetryDatabase } from './db.js';
+import { externalHolder, roleLabel } from './external.js';
 import { RoleStateMachine } from './state-machine.js';
 import { computeOverviewCard, computeRepoFullStats } from './stats-engine.js';
 import type {
@@ -261,8 +262,10 @@ export class PrMcRuntime {
       );
     }
 
+    // An externally held PR MC is never launched by PR-MC, so there is no local program to check.
+    const prMcExternal = params.role === 'pr_mc' && Boolean(externalHolder(repo, 'pr_mc'));
     let preflight: ClientPreflightResult | undefined;
-    if (repo.writeMode === 'live' && !params.skipPreflight) {
+    if (repo.writeMode === 'live' && !params.skipPreflight && !prMcExternal) {
       preflight = await this.preflight(params.client, true);
       if (!preflight.ok) {
         throw new Error(`Can't hand ${params.role === 'pr_mc' ? 'PR MC' : 'Migration Owner'} to ${params.client}: ${preflight.detail}`);
@@ -278,7 +281,7 @@ export class PrMcRuntime {
       force: params.force,
     });
 
-    if (params.force && result.previousLease) {
+    if (params.force && result.previousLease && !result.unchanged) {
       this.launchers.killProcess(repo.id, params.role, `Force cutover to ${params.client}`);
       if (result.previousLease.client === 'antigravity' && result.previousLease.sessionId) {
         void this.launchers.retireAntigravityConversation(result.previousLease.sessionId, params.role);
@@ -372,7 +375,8 @@ export class PrMcRuntime {
   /** Is the agent holding this role actually running? */
   public getRoleLiveness(repo: RepoConfig, role: RoleType, nowMs = Date.now()): RoleLiveness {
     const lease = this.db.getCurrentLease(repo.id, role);
-    if (role === 'migration_owner' && repo.externalMigrationOwner?.enabled) {
+    const external = externalHolder(repo, role);
+    if (external) {
       return {
         role,
         leaseId: lease?.leaseId,
@@ -380,7 +384,7 @@ export class PrMcRuntime {
         state: 'external',
         notRunning: false,
         lastHeartbeatAt: lease?.lastHeartbeatAt,
-        detail: `Held externally by ${repo.externalMigrationOwner.label || 'an external agent'}; PR-MC does not launch or watch it.`,
+        detail: `Held externally by ${external.label || 'an external agent'}; PR-MC does not launch or watch it.`,
       };
     }
     if (!lease) {
@@ -540,6 +544,16 @@ export class PrMcRuntime {
   public async initiateScheduledRotation(repo: RepoConfig, role: RoleType, reason: string): Promise<void> {
     const current = this.db.getCurrentLease(repo.id, role);
     if (!current || current.status !== 'active') return;
+    const external = externalHolder(repo, role);
+    if (external) {
+      this.db.recordAuditEvent(
+        repo.id,
+        'rotation_skipped',
+        'pr-mc:rotation-engine',
+        `Skipped ${roleLabel(role)} rotation because it is held externally (${external.label || 'an external agent'}): ${reason}`.slice(0, 600),
+      );
+      return;
+    }
     await this.switchRole({
       repoId: repo.id,
       role,
@@ -555,6 +569,16 @@ export class PrMcRuntime {
     const repo = this.findRepo(staleRepo.id) ?? staleRepo;
     if (repo.writeMode !== 'live') {
       this.db.recordAuditEvent(repo.id, 'failover_skipped', 'pr-mc:watchdog', `Skipped ${role} failover because the repo is read-only: ${reason}`.slice(0, 600));
+      return;
+    }
+    const external = externalHolder(repo, role);
+    if (external) {
+      this.db.recordAuditEvent(
+        repo.id,
+        'failover_skipped',
+        'pr-mc:watchdog',
+        `Skipped ${roleLabel(role)} failover because it is held externally (${external.label || 'an external agent'}): ${reason}`.slice(0, 600),
+      );
       return;
     }
     const loopKey = `${repo.id}:${role}`;
@@ -582,15 +606,6 @@ export class PrMcRuntime {
     }
     recentFailovers.push(Date.now());
     this.failoverTimes.set(loopKey, recentFailovers);
-    if (role === 'migration_owner' && repo.externalMigrationOwner?.enabled) {
-      this.db.recordAuditEvent(
-        repo.id,
-        'failover_skipped',
-        'pr-mc:watchdog',
-        `Skipped Migration Owner failover because it is held externally (${repo.externalMigrationOwner.label}): ${reason}`.slice(0, 600),
-      );
-      return;
-    }
     this.launchers.killProcess(repo.id, role, `Failover: ${reason}`);
     const excludeClients = await this.unreadyFailoverClients(repo);
     const { failedLease, newLease } = this.stateMachine.triggerFailover({

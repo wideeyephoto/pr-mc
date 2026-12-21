@@ -251,6 +251,34 @@ export const App: React.FC = () => {
   const prMcLiveness = repoBundle?.liveness?.pr_mc;
   const migLiveness = repoBundle?.liveness?.migration_owner;
   const externalMig = repo?.externalMigrationOwner?.enabled ? repo.externalMigrationOwner : null;
+  const externalPrMc = repo?.externalPrMc?.enabled ? repo.externalPrMc : null;
+
+  const handleToggleExternalPrMc = async () => {
+    if (!selectedRepoId) return;
+    try {
+      if (externalPrMc) {
+        if (!window.confirm('Release the external hold? After this, PR-MC can launch, rotate and fail over the PR MC again.')) return;
+        await apiFetch(repoApiBase(selectedRepoId), {
+          method: 'PATCH',
+          body: JSON.stringify({ externalPrMc: { enabled: false, label: externalPrMc.label } }),
+        });
+        setToast('PR MC is no longer marked as held externally.');
+      } else {
+        const label = window.prompt('Who holds the PR MC role outside PR-MC?', 'Muse (my own session)');
+        if (!label) return;
+        await apiFetch(repoApiBase(selectedRepoId), {
+          method: 'PATCH',
+          body: JSON.stringify({
+            externalPrMc: { enabled: true, label: label.trim(), setAt: new Date().toISOString() },
+          }),
+        });
+        setToast(`PR MC marked as held by ${label.trim()}. PR-MC will not launch, rotate or fail it over.`);
+      }
+      await Promise.all([loadOverview(), loadRepoDetail()]);
+    } catch (err) {
+      setToast((err as Error).message);
+    }
+  };
 
   const handleToggleExternalMigrationOwner = async () => {
     if (!selectedRepoId) return;
@@ -483,9 +511,11 @@ export const App: React.FC = () => {
                       <>
                         <span className="pill mono">{prMc.leaseId}</span>
                         <LivenessPill liveness={prMcLiveness} />
-                        <button className="btn" onClick={() => handleRotate('pr_mc', false)}>
-                          <RotateCw size={13} /> Rotate Now
-                        </button>
+                        {!externalPrMc && (
+                          <button className="btn" onClick={() => handleRotate('pr_mc', false)}>
+                            <RotateCw size={13} /> Rotate Now
+                          </button>
+                        )}
                         {prMc.status === 'draining' && prMc.pendingSuccessor && (
                           <button
                             className="btn btn-danger"
@@ -496,6 +526,9 @@ export const App: React.FC = () => {
                         )}
                       </>
                     )}
+                    <button className={`btn ${externalPrMc ? 'btn-success' : ''}`} onClick={handleToggleExternalPrMc}>
+                      {externalPrMc ? `Held externally: ${externalPrMc.label}` : 'Held by an external agent?'}
+                    </button>
                   </div>
                 </div>
                 <div className="agent-grid">
@@ -508,7 +541,17 @@ export const App: React.FC = () => {
                       <button
                         key={agent}
                         className={`agent-tile ${cls}`}
-                        onClick={() => handleSwitchRole('pr_mc', agent, false)}
+                        title={externalPrMc ? `Held externally by ${externalPrMc.label}. Switching to another agent gives it a new lease.` : undefined}
+                        onClick={() => {
+                          if (
+                            externalPrMc &&
+                            prMc?.client !== agent &&
+                            !window.confirm(`The PR MC is held externally by ${externalPrMc.label}. Move it to ${AGENT_DISPLAY[agent].label} anyway?`)
+                          ) {
+                            return;
+                          }
+                          void handleSwitchRole('pr_mc', agent, false);
+                        }}
                       >
                         <div className="agent-name">
                           <span>{AGENT_DISPLAY[agent].label}</span>

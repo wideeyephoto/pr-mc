@@ -142,7 +142,8 @@ describe('RoleStateMachine & ContinuousQueueAuditor', () => {
     // Once CI is green and front PR sits untouched for 30m with no heartbeat -> stall + auto-failover!
     db.upsertLease({ ...initial.activeLease, lastHeartbeatAt: thirtyMinAgo });
     db.replaceOpenPrSnapshots(repo.id, [{ ...basePr, ciState: 'success' }]);
-    const stalledRes = await auditor.sweep(repo);
+    // Sweep 30 minutes on: the lease itself is then 30 minutes old, so the stall timer has run out too.
+    const stalledRes = await auditor.sweep(repo, Date.now() + 30 * 60_000);
     expect(stalledRes.failoverTriggered).toBe(true);
     expect(failoverReasons).toHaveLength(1);
     expect(db.listAuditFindings(repo.id, 'open').some((f) => f.kind === 'queue_stalled')).toBe(true);
