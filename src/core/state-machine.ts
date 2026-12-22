@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { TelemetryDatabase } from './db.js';
+import { externalHolder, withoutRotation } from './external.js';
 import { evaluateMigrationRotation, evaluatePrMcRotation } from './rotation-engine.js';
 import type {
   AgentClientId,
@@ -28,6 +29,8 @@ export interface SwitchResult {
   previousLease: RoleLease | null;
   activeLease: RoleLease;
   needsLaunch: boolean;
+  /** True when the switch kept the existing lease (same agent, role held externally). */
+  unchanged?: boolean;
 }
 
 export class RoleStateMachine {
@@ -90,6 +93,31 @@ export class RoleStateMachine {
 
     const now = new Date().toISOString();
     const current = this.db.getCurrentLease(repo.id, role);
+
+    // A role held externally keeps its lease id when it is "switched" to the agent that already holds
+    // it: the external agent only knows the id it was given, so a fresh id would strand it.
+    if (current && current.client === client && externalHolder(repo, role)) {
+      const kept: RoleLease =
+        current.status === 'active'
+          ? current
+          : { ...current, status: 'active', pendingSuccessor: undefined, pendingReason: undefined };
+      if (kept !== current) this.db.upsertLease(kept);
+      this.db.recordAuditEvent(
+        repo.id,
+        'role_switch_unchanged',
+        actor,
+        `Kept ${role} lease ${kept.leaseId}: ${client} already holds it and the role is held externally (${reason})`,
+        { leaseId: kept.leaseId, generation: kept.generation },
+      );
+      return {
+        mode: 'immediate',
+        generation: this.db.getRepoRuntime(repo.id).generation,
+        previousLease: current,
+        activeLease: kept,
+        needsLaunch: false,
+        unchanged: true,
+      };
+    }
 
     // If incumbent is actively working an in-flight PR/migration and not forced, enter graceful drain
     const incumbentBusy =
@@ -274,6 +302,13 @@ export class RoleStateMachine {
     }
     if (current.status !== 'active' && current.status !== 'draining') {
       throw new Error(`Lease ${leaseId} is already ${current.status}.`);
+    }
+    // An externally held PR MC keeps one lease until an operator switches it; it never hands itself off.
+    const external = role === 'pr_mc' ? externalHolder(repo, 'pr_mc') : undefined;
+    if (external) {
+      throw new Error(
+        `The PR MC is held externally by ${external.label || 'an external agent'}, so PR-MC does not hand it off. Keep using lease ${leaseId}; an operator can switch the role in PR-MC if it should move.`,
+      );
     }
 
     const now = new Date().toISOString();
@@ -539,7 +574,7 @@ export class RoleStateMachine {
       lastSeenAt: now,
     });
 
-    const rotation =
+    const evaluated =
       updated.role === 'pr_mc'
         ? evaluatePrMcRotation(
             updated,
@@ -548,6 +583,8 @@ export class RoleStateMachine {
             params.repo.frictionWeights,
           )
         : evaluateMigrationRotation(updated, params.repo.migrationRotationPolicy);
+    // An externally held role is never rotated (release target, session age or quota pressure).
+    const rotation = externalHolder(params.repo, updated.role) ? withoutRotation(evaluated) : evaluated;
 
     if (rotation.shouldRotate && updated.status === 'active') {
       const draining: RoleLease = {
@@ -632,12 +669,13 @@ export class RoleStateMachine {
       lastHeartbeatAt: now,
       activePrNumber: undefined,
     };
-    const evaluation = evaluatePrMcRotation(
+    const evaluated = evaluatePrMcRotation(
       tempLease,
       leaseReleases,
       params.repo.rotationPolicy,
       params.repo.frictionWeights,
     );
+    const evaluation = externalHolder(params.repo, 'pr_mc') ? withoutRotation(evaluated) : evaluated;
 
     const updatedLease: RoleLease = {
       ...tempLease,

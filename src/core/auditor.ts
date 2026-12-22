@@ -1,5 +1,6 @@
 import type { AlertDispatcher } from './alerts.js';
 import type { TelemetryDatabase } from './db.js';
+import { externalHolder } from './external.js';
 import { evaluatePrMcRotation } from './rotation-engine.js';
 import type { RoleStateMachine } from './state-machine.js';
 import type { AuditFinding, RepoConfig } from './types.js';
@@ -90,9 +91,13 @@ export class ContinuousQueueAuditor {
       front.missingMigrationReceipts.length === 0 &&
       (!front.hasMigrationFiles || front.hasMigrationHandoff);
 
+    const prMcExternal = externalHolder(repo, 'pr_mc');
     if (frontActionable) {
+      // Silence is measured from the latest sign of life. The lease start counts, so a PR MC that was
+      // assigned a minute ago is not judged by how long the front PR had already been waiting.
       const lastActivityMs = Math.max(
         front.queuedAt ? Date.parse(front.queuedAt) : 0,
+        prMc?.startedAt ? Date.parse(prMc.startedAt) : 0,
         prMc?.lastHeartbeatAt ? Date.parse(prMc.lastHeartbeatAt) : 0,
         prMc?.lastActionAt ? Date.parse(prMc.lastActionAt) : 0,
       );
@@ -119,8 +124,9 @@ export class ContinuousQueueAuditor {
           detectedAt: existingOpen.get(stallId)?.detectedAt ?? nowIso,
         });
 
-        // Auto-failover if an active PR MC lease exists and repo isn't purely read-only
-        if (prMc && prMc.status === 'active' && repo.fallbackChain.length > 1) {
+        // Auto-failover if an active PR MC lease exists and repo isn't purely read-only.
+        // An externally held PR MC is only reported: PR-MC never replaces it.
+        if (prMc && prMc.status === 'active' && !prMcExternal && repo.fallbackChain.length > 1) {
           const reason = `Smart stall detector: front PR #${front.prNumber} actionable for ${silentMin}m with no heartbeat from ${prMc.client}`;
           failoverTriggered = true;
           await this.onAutoFailover?.(repo, reason);
@@ -172,7 +178,7 @@ export class ContinuousQueueAuditor {
     }
 
     // 5. Check adaptive 10-40 rotation due (wall-clock age or release count)
-    if (prMc && prMc.status === 'active') {
+    if (prMc && prMc.status === 'active' && !prMcExternal) {
       const rot = evaluatePrMcRotation(
         prMc,
         this.db.listReleasesByLease(prMc.leaseId),

@@ -120,6 +120,12 @@ export interface RepoConfig {
   webhooks: WebhookTarget[];
   /** When enabled, the Migration Owner role is held by an agent PR-MC does not launch (for example a cloud thread). */
   externalMigrationOwner?: ExternalRoleHolder;
+  /**
+   * When enabled, the PR MC role is held by an agent PR-MC does not launch (for example the
+   * operator's own Muse session). PR-MC then never launches, fails over, rotates or hands off
+   * the PR MC; the lease id only changes when an operator switches it to a different agent.
+   */
+  externalPrMc?: ExternalRoleHolder;
   /** Minutes a freshly launched local agent has to check in before it is treated as not running. Default 3. */
   launchGraceMinutes?: number;
   createdAt: string;
