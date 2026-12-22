@@ -413,6 +413,12 @@ export function createPrMcHttpServer(runtime: PrMcRuntime): http.Server {
             client: AgentClientId | 'default';
             template: string;
           };
+          if (typeof body.template !== 'string' || !body.template.trim()) {
+            return sendJson(res, 400, {
+              error:
+                'template must be plain text. In Windows PowerShell read the file with [IO.File]::ReadAllText(path), not Get-Content.',
+            });
+          }
           const nextCustom = {
             ...repo.customScripts,
             [body.role]: {

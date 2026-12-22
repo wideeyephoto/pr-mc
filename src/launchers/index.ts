@@ -28,6 +28,15 @@ export interface ConsoleLogLine {
   at: string;
 }
 
+export interface LaunchParams {
+  repo: RepoConfig;
+  lease: RoleLease;
+  wakeReason?: string;
+  previousHandoffSummary?: string;
+  executionModeOverride?: LaunchExecutionMode;
+  dryRunOnly?: boolean;
+}
+
 export interface LaunchOutcome {
   launched: boolean;
   mode:
@@ -259,14 +268,18 @@ export class HybridLauncherSupervisor {
     }
   }
 
-  public async launchOrWake(params: {
-    repo: RepoConfig;
-    lease: RoleLease;
-    wakeReason?: string;
-    previousHandoffSummary?: string;
-    executionModeOverride?: LaunchExecutionMode;
-    dryRunOnly?: boolean;
-  }): Promise<LaunchOutcome> {
+  public async launchOrWake(params: LaunchParams): Promise<LaunchOutcome> {
+    try {
+      return await this.launchOrWakeUnguarded(params);
+    } catch (err) {
+      // A launch that throws must report a failure (so a switch is rolled back), never a 500 with a lease nobody runs.
+      const detail = `Could not start ${params.lease.client}: ${(err as Error).message}`.slice(0, 600);
+      this.appendLog(params.repo.id, params.lease.role, params.lease.client, params.lease.leaseId, 'stderr', detail);
+      return { launched: false, mode: 'dry_run_artifact', failed: true, promptFilePath: '', detail };
+    }
+  }
+
+  private async launchOrWakeUnguarded(params: LaunchParams): Promise<LaunchOutcome> {
     const { repo, lease, wakeReason, previousHandoffSummary, dryRunOnly = false } = params;
     const app = this.getAppConfig();
     const clientCfg = app.clients[lease.client];

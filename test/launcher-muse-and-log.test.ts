@@ -59,3 +59,24 @@ describe('role log', () => {
     expect(line).toBe('15:50:07 system Spawned muse headless runner');
   });
 });
+
+describe('saved runbook scripts', () => {
+  it('ignores a saved script that is not plain text', async () => {
+    const { createDefaultRepoConfig } = await import('../src/core/config.js');
+    const { getEffectiveTemplate, DEFAULT_PR_MC_SCRIPT } = await import('../src/core/templates.js');
+    const repo = createDefaultRepoConfig('acme', 'shop');
+    // What Windows PowerShell 5.1 sends for Get-Content output passed through ConvertTo-Json
+    (repo as { customScripts: unknown }).customScripts = {
+      pr_mc: { default: { value: 'rules', PSPath: 'C:\\x.md' } },
+    };
+    expect(getEffectiveTemplate(repo, 'pr_mc', 'muse')).toBe(DEFAULT_PR_MC_SCRIPT);
+  });
+
+  it('uses a plain-text script', async () => {
+    const { createDefaultRepoConfig } = await import('../src/core/config.js');
+    const { getEffectiveTemplate } = await import('../src/core/templates.js');
+    const repo = createDefaultRepoConfig('acme', 'shop');
+    repo.customScripts = { pr_mc: { default: '# LGQ runbook {{lease_id}}' } };
+    expect(getEffectiveTemplate(repo, 'pr_mc', 'muse')).toBe('# LGQ runbook {{lease_id}}');
+  });
+});
