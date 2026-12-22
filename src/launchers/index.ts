@@ -69,26 +69,99 @@ export function roleLogPath(dataDir: string, repoId: string, role: RoleType): st
 
 const ROLE_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
-/** One readable line per output line. JSON events are shortened to their type and text. */
-export function readableLogLine(line: ConsoleLogLine): string {
+const TEXT_KEYS = ['text', 'delta', 'content', 'message', 'summary'];
+
+function findString(value: unknown, keys: string[], depth = 4): string | undefined {
+  if (!value || typeof value !== 'object' || depth < 0) return undefined;
+  const obj = value as Record<string, unknown>;
+  for (const key of keys) {
+    const v = obj[key];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  for (const v of Object.values(obj)) {
+    const found = findString(v, keys, depth - 1);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** Bookkeeping events from Muse's event stream that say nothing a person needs to see. */
+const QUIET_MUSE_EVENTS = new Set([
+  'runtime.command.accepted',
+  'session.run.linked',
+  'run.model.configured',
+  'session.workspace_branch.observed',
+  'turn.input.user',
+  'task.stream.linked',
+  'task.lifecycle.accepted',
+  'task.lifecycle.scheduled',
+  'task.lifecycle.started',
+  'task.lifecycle.status',
+  'task.lifecycle.completed',
+  'task.lifecycle.side_effect_intent',
+]);
+
+const shortTool = (name: string): string =>
+  name.replace(/^tool[.:]/, '').replace(/^mcp__pr_mc__/, 'pr-mc ').replace(/^mcp__/, '');
+
+/** Muse's `--json` stream: one event per line with `payload_type` and `payload`. Null means skip the line. */
+export function museEventLine(event: Record<string, unknown>): string | null {
+  const type = typeof event.payload_type === 'string' ? event.payload_type : '';
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  const inner = (payload.event ?? {}) as Record<string, unknown>;
+  if (type === 'run.lifecycle.started') return 'started on the runbook';
+  if (type === 'task.lifecycle.proposed') {
+    const kind = typeof inner.task_kind === 'string' ? inner.task_kind : '';
+    return kind.startsWith('tool.') ? `tool ${shortTool(kind)}` : null;
+  }
+  if (type === 'task.lifecycle.output') {
+    const chunk = typeof inner.chunk === 'string' ? inner.chunk : '';
+    let command: string | undefined;
+    try {
+      command = findString(JSON.parse(chunk), ['command'], 1);
+    } catch {
+      // The chunk is plain output
+    }
+    return command ? `ran ${command}` : `out ${chunk.slice(0, 200)}`;
+  }
+  if (type === 'tool.result') {
+    const facts = (payload.correlation_facts ?? {}) as Record<string, unknown>;
+    const outcome = String(facts.outcome ?? '');
+    if (outcome === 'success') return null;
+    return `FAIL ${shortTool(String(facts.tool_name ?? 'tool'))} ${outcome}`.trim();
+  }
+  if (QUIET_MUSE_EVENTS.has(type) || event.record_type === 'reconciliation') return null;
+  const said = findString(payload, TEXT_KEYS);
+  if (said) return `${type.startsWith('turn.output') || type.includes('assistant') ? 'says' : `${type}:`} ${said}`;
+  return type ? type : null;
+}
+
+/** One readable line per output line, or null to leave it out of the role log. */
+export function readableLogLine(line: ConsoleLogLine): string | null {
   let text = line.text;
   if (text.startsWith('{')) {
     try {
       const event = JSON.parse(text) as Record<string, unknown>;
-      const pick = (v: unknown): string | undefined =>
-        typeof v === 'string' && v.trim() ? v.trim() : undefined;
-      const nested = (event.item ?? event.message ?? event.data) as Record<string, unknown> | undefined;
-      const kind = pick(event.type) ?? pick(event.event) ?? pick(nested?.type) ?? 'event';
-      const body =
-        pick(event.text) ??
-        pick(event.message) ??
-        pick(event.content) ??
-        pick(event.command) ??
-        pick(nested?.text) ??
-        pick(nested?.content) ??
-        pick(nested?.command) ??
-        text;
-      text = `${kind}: ${body}`;
+      if ('payload_type' in event) {
+        const museLine = museEventLine(event);
+        if (museLine === null) return null;
+        text = museLine;
+      } else {
+        const pick = (v: unknown): string | undefined =>
+          typeof v === 'string' && v.trim() ? v.trim() : undefined;
+        const nested = (event.item ?? event.message ?? event.data) as Record<string, unknown> | undefined;
+        const kind = pick(event.type) ?? pick(event.event) ?? pick(nested?.type) ?? 'event';
+        const body =
+          pick(event.text) ??
+          pick(event.message) ??
+          pick(event.content) ??
+          pick(event.command) ??
+          pick(nested?.text) ??
+          pick(nested?.content) ??
+          pick(nested?.command) ??
+          text;
+        text = `${kind}: ${body}`;
+      }
     } catch {
       // Not JSON after all; keep the raw line
     }
@@ -129,7 +202,9 @@ export class HybridLauncherSupervisor {
       if (existsSync(file) && statSync(file).size > ROLE_LOG_MAX_BYTES) {
         renameSync(file, `${file}.1`);
       }
-      appendFileSync(file, `${readableLogLine(entry)}\n`, 'utf8');
+      const readable = readableLogLine(entry);
+      if (readable === null) return;
+      appendFileSync(file, `${readable}\n`, 'utf8');
     } catch {
       // The on-disk log is a convenience; never let it stop a launch
     }
@@ -194,7 +269,8 @@ export class HybridLauncherSupervisor {
       at: new Date().toISOString(),
     };
     this.consoleBuffer.push(entry);
-    this.writeRoleLog(entry);
+    // The role log gets the whole line, so long JSON events still parse into a readable line.
+    this.writeRoleLog({ ...entry, text });
     if (this.consoleBuffer.length > 1200) {
       this.consoleBuffer.splice(0, this.consoleBuffer.length - 1200);
     }
