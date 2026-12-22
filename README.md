@@ -50,3 +50,7 @@ Every runner's output also goes to a readable log, `~/.pr-mc/logs/<owner>-<repo>
 ```powershell
 Get-Content "$env:USERPROFILE\.pr-mc\logs\wideeyephoto-lets-get-quoted\pr_mc.log" -Tail 80 -Wait
 ```
+
+## Keeping a headless agent running
+
+A headless run such as `muse exec` ends when the agent decides its pass is done. While that agent still holds the lease, PR-MC starts it again 60 seconds later with the full runbook. A run that ends in under a minute waits 10 minutes before the next start, so an agent that exits at once never loops. Set `keepAliveSeconds` on the repo (`PATCH /api/repos/<owner>/<repo>`) to change the wait, or `0` to turn this off. It only runs in live write mode, so a read-only follower never starts anything. A crash (non-zero exit) still goes to failover as before.

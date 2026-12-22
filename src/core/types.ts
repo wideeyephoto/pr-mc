@@ -108,6 +108,11 @@ export interface RepoConfig {
   name: string;
   defaultBranch: string;              // default 'main'
   writeMode: WriteMode;               // default 'read_only'
+  /**
+   * Restart a headless agent this many seconds after its run ends cleanly while it still holds the
+   * lease (default 60; 0 turns it off). Only in live write mode.
+   */
+  keepAliveSeconds?: number;
   localRepoPath?: string;             // optional path to local git clone
   worktreeRoot?: string;              // e.g. 'W:/pr-mc-worktrees'
   apiOnlyPrMc: boolean;               // true = skip PR MC local worktree

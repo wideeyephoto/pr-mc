@@ -189,6 +189,8 @@ export class HybridLauncherSupervisor {
     private readonly db: TelemetryDatabase,
     private readonly github: GitHubClient,
     private readonly onRateLimitOrCrash?: (repo: RepoConfig, lease: RoleLease, reason: string) => void,
+    /** A headless runner finished cleanly (exit 0) while its lease is still active. */
+    private readonly onCleanExit?: (repo: RepoConfig, lease: RoleLease, runSeconds: number) => void,
   ) {}
 
   private procKey(repoId: string, role: RoleType): string {
@@ -236,6 +238,17 @@ export class HybridLauncherSupervisor {
     } catch {
       this.liveWindows.delete(key);
     }
+  }
+
+  public noteKeepAlive(repoId: string, lease: RoleLease, delaySeconds: number, runSeconds: number): void {
+    this.appendLog(
+      repoId,
+      lease.role,
+      lease.client,
+      lease.leaseId,
+      'system',
+      `${lease.client} finished its run after ${runSeconds}s; starting it again in ${delaySeconds}s (keepAliveSeconds).`,
+    );
   }
 
   public subscribeConsole(listener: (line: ConsoleLogLine) => void): () => void {
@@ -768,6 +781,7 @@ export class HybridLauncherSupervisor {
     child.stdout?.on('data', (b: Buffer) => handleChunk('stdout', b));
     child.stderr?.on('data', (b: Buffer) => handleChunk('stderr', b));
 
+    const startedAtMs = Date.now();
     child.on('exit', (code, signal) => {
       if (this.processes.get(key) === child) {
         this.processes.delete(key);
@@ -788,6 +802,12 @@ export class HybridLauncherSupervisor {
             currentLease,
             `${lease.client} runner exited unexpectedly with code ${code}.`,
           );
+        }
+      }
+      if (code === 0 && !rateLimitHit) {
+        const currentLease = this.db.getLease(lease.leaseId);
+        if (currentLease && currentLease.status === 'active') {
+          this.onCleanExit?.(repo, currentLease, Math.round((Date.now() - startedAtMs) / 1000));
         }
       }
     });

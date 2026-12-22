@@ -86,6 +86,9 @@ export class PrMcRuntime {
       (repo, lease, reason) => {
         void this.handleAutoFailover(repo, lease.role, reason);
       },
+      (repo, lease, runSeconds) => {
+        this.scheduleKeepAlive(repo, lease, runSeconds);
+      },
     );
     this.launchers.subscribeConsole((line: ConsoleLogLine) => {
       this.emitSse({ type: 'console_line', repoId: line.repoId, payload: line });
@@ -665,6 +668,27 @@ export class PrMcRuntime {
     return excluded.size >= repo.fallbackChain.length ? [] : [...excluded];
   }
 
+  /**
+   * Keep a headless agent running: when its run ends cleanly and it still holds the lease, start it
+   * again after `keepAliveSeconds` (default 60; 0 turns this off). A run shorter than a minute waits
+   * 10 minutes instead, so an agent that exits at once never loops.
+   */
+  public scheduleKeepAlive(staleRepo: RepoConfig, lease: RoleLease, runSeconds: number): void {
+    const repo = this.findRepo(staleRepo.id) ?? staleRepo;
+    const delaySeconds = keepAliveDelaySeconds(repo, runSeconds);
+    if (delaySeconds === null) return;
+    this.launchers.noteKeepAlive(repo.id, lease, delaySeconds, runSeconds);
+    const timer = setTimeout(() => {
+      const current = this.db.getCurrentLease(repo.id, lease.role);
+      if (!current || current.leaseId !== lease.leaseId || current.status !== 'active') return;
+      if (this.launchers.isRunning(repo.id, lease.role).running) return;
+      void this.wakeActiveRole(repo, lease.role, `keep_alive: previous run ended after ${runSeconds}s`).catch(() => {
+        // A failed relaunch is logged by the launcher; the liveness sweep takes it from there
+      });
+    }, delaySeconds * 1000);
+    timer.unref();
+  }
+
   public async wakeActiveRole(staleRepo: RepoConfig, role: RoleType, reason: string): Promise<void> {
     const repo = this.findRepo(staleRepo.id) ?? staleRepo;
     const lease = this.db.getCurrentLease(repo.id, role);
@@ -833,4 +857,12 @@ export class PrMcRuntime {
     this.stopTunnel();
     this.db.close();
   }
+}
+
+/** Seconds to wait before restarting a runner that ended cleanly, or null for no restart. */
+export function keepAliveDelaySeconds(repo: RepoConfig, runSeconds: number): number | null {
+  if (repo.writeMode !== 'live') return null;
+  const configured = repo.keepAliveSeconds ?? 60;
+  if (configured <= 0) return null;
+  return runSeconds < 60 ? Math.max(configured, 600) : configured;
 }
