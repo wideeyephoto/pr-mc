@@ -36,3 +36,17 @@ pr-mc install-mcp --clients claude,codex,antigravity,muse,grok,github --hooks --
 ## Private Repository Presets
 
 Keep private repository settings outside the open-source tree by placing JSON presets in `~/.pr-mc/presets/<name>.json` and passing `--preset <name>` (or typing `<name>` in the **Connect Repo** dialog).
+
+## Repository runbooks
+
+PR-MC writes the runbook each agent starts with from a template. A repository can replace the template for one role (and one client, or `default` for all) with `PUT /api/repos/<owner>/<repo>/scripts` and a body of `{"role":"pr_mc","client":"default","template":"..."}`. Keep the `{{...}}` placeholders. `presets/lets-get-quoted/pr_mc.md` is the PR MC template for `wideeyephoto/lets-get-quoted`: PR-MC's own protocol plus that repository's merge rules.
+
+Muse runs headless with `--yolo --disable-request-user-input`, so it never stops to ask and its runbook is its only guardrail. `muse exec` cannot resume a session, so every Muse start, wakes included, gets the full runbook.
+
+## Watching a headless agent
+
+Every runner's output also goes to a readable log, `~/.pr-mc/logs/<owner>-<repo>/<role>.log` (rolled over at 5 MB). On Windows, PR-MC opens one window per role that follows that log the first time it starts a headless runner. Closing the window never stops the agent. Set `"liveWindow": false` on a client in `config.json` to turn the window off. To open it by hand:
+
+```powershell
+Get-Content "$env:USERPROFILE\.pr-mc\logs\wideeyephoto-lets-get-quoted\pr_mc.log" -Tail 80 -Wait
+```
