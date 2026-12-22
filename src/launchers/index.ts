@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { saveConfig, writeFileSafe } from '../core/config.js';
 import type { TelemetryDatabase } from '../core/db.js';
@@ -48,12 +48,59 @@ export interface LaunchOutcome {
 
 const RATE_LIMIT_RE = /rate.?limit|quota.?exceeded|429\b|overloaded|usage.?limit|credit balance/i;
 
+/**
+ * Muse runs with --yolo and never asks, so its runbook is its only guardrail. `muse exec` cannot
+ * resume a session, so every start (first launch or wake) gets the full hydrated runbook file,
+ * which already carries the wake reason in its snapshot, never a one-line wake prompt.
+ */
+/** Readable role log on disk, so a person can watch a headless agent: <dataDir>/logs/<owner>-<repo>/<role>.log */
+export function roleLogPath(dataDir: string, repoId: string, role: RoleType): string {
+  return path.join(dataDir, 'logs', repoId.replace(/[^a-zA-Z0-9._-]/g, '-'), `${role}.log`);
+}
+
+const ROLE_LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+/** One readable line per output line. JSON events are shortened to their type and text. */
+export function readableLogLine(line: ConsoleLogLine): string {
+  let text = line.text;
+  if (text.startsWith('{')) {
+    try {
+      const event = JSON.parse(text) as Record<string, unknown>;
+      const pick = (v: unknown): string | undefined =>
+        typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      const nested = (event.item ?? event.message ?? event.data) as Record<string, unknown> | undefined;
+      const kind = pick(event.type) ?? pick(event.event) ?? pick(nested?.type) ?? 'event';
+      const body =
+        pick(event.text) ??
+        pick(event.message) ??
+        pick(event.content) ??
+        pick(event.command) ??
+        pick(nested?.text) ??
+        pick(nested?.content) ??
+        pick(nested?.command) ??
+        text;
+      text = `${kind}: ${body}`;
+    } catch {
+      // Not JSON after all; keep the raw line
+    }
+  }
+  const time = line.at.slice(11, 19);
+  return `${time} ${line.stream.padEnd(6)} ${text.replace(/\s+/g, ' ').slice(0, 600)}`;
+}
+
+export function museExecArgs(promptFilePath: string, cwd: string, model?: string): string[] {
+  const modelArgs = model ? ['--model', model] : [];
+  return ['exec', '--prompt-file', promptFilePath, '--workspace', cwd, '--json', '--yolo', '--disable-request-user-input', ...modelArgs];
+}
+
 export class HybridLauncherSupervisor {
   private readonly processes = new Map<string, ChildProcess>();
   /** Last time each lease's subprocess wrote any output (in-memory liveness signal). */
   private readonly lastOutputAt = new Map<string, string>();
   private readonly consoleBuffer: ConsoleLogLine[] = [];
   private readonly listeners = new Set<(line: ConsoleLogLine) => void>();
+  /** Roles whose live-output window this server already opened (one per role per server run). */
+  private readonly liveWindows = new Set<string>();
 
   constructor(
     private readonly getAppConfig: () => AppConfig,
@@ -64,6 +111,47 @@ export class HybridLauncherSupervisor {
 
   private procKey(repoId: string, role: RoleType): string {
     return `${repoId}:${role}`;
+  }
+
+  private writeRoleLog(entry: ConsoleLogLine): void {
+    try {
+      const file = roleLogPath(this.getAppConfig().dataDir, entry.repoId, entry.role);
+      mkdirSync(path.dirname(file), { recursive: true });
+      if (existsSync(file) && statSync(file).size > ROLE_LOG_MAX_BYTES) {
+        renameSync(file, `${file}.1`);
+      }
+      appendFileSync(file, `${readableLogLine(entry)}\n`, 'utf8');
+    } catch {
+      // The on-disk log is a convenience; never let it stop a launch
+    }
+  }
+
+  /** Windows: open one window per role that follows the role log. Closing it never stops the agent. */
+  private openLiveWindow(repoId: string, role: RoleType, client: AgentClientId): void {
+    if (process.platform !== 'win32') return;
+    if (this.getAppConfig().clients[client]?.liveWindow === false) return;
+    const key = this.procKey(repoId, role);
+    if (this.liveWindows.has(key)) return;
+    this.liveWindows.add(key);
+    const file = roleLogPath(this.getAppConfig().dataDir, repoId, role);
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      appendFileSync(file, '', 'utf8');
+    } catch {
+      // Get-Content waits for the file either way
+    }
+    const title = `PR-MC live: ${role === 'pr_mc' ? 'PR MC' : 'Migration Owner'} (${repoId})`;
+    const command = `$Host.UI.RawUI.WindowTitle = '${title.replace(/'/g, "''")}'; Get-Content -LiteralPath '${file.replace(/'/g, "''")}' -Tail 80 -Wait`;
+    try {
+      const child = spawn('cmd.exe', ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-NoProfile', '-Command', command], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.unref();
+    } catch {
+      this.liveWindows.delete(key);
+    }
   }
 
   public subscribeConsole(listener: (line: ConsoleLogLine) => void): () => void {
@@ -97,6 +185,7 @@ export class HybridLauncherSupervisor {
       at: new Date().toISOString(),
     };
     this.consoleBuffer.push(entry);
+    this.writeRoleLog(entry);
     if (this.consoleBuffer.length > 1200) {
       this.consoleBuffer.splice(0, this.consoleBuffer.length - 1200);
     }
@@ -504,10 +593,7 @@ export class HybridLauncherSupervisor {
         ? ['exec', 'resume', lease.sessionId, wakePrompt]
         : ['exec', wakePrompt];
     } else if (lease.client === 'muse') {
-      const modelArgs = clientCfg.model ? ['--model', clientCfg.model] : [];
-      args = lease.sessionId && wakeReason
-        ? ['exec', '--workspace', cwd, '--json', '--yolo', '--disable-request-user-input', ...modelArgs, wakePrompt]
-        : ['exec', '--prompt-file', promptFilePath, '--workspace', cwd, '--json', '--yolo', '--disable-request-user-input', ...modelArgs];
+      args = museExecArgs(promptFilePath, cwd, clientCfg.model);
     } else {
       // Grok Build CLI: a bare prompt opens the interactive TUI, which never runs without a terminal.
       // Use single-turn headless mode with machine-readable output and auto-approved tools.
@@ -529,6 +615,7 @@ export class HybridLauncherSupervisor {
 
     this.processes.set(key, child);
     this.db.upsertLease({ ...lease, processPid: child.pid, worktreePath: cwd });
+    this.openLiveWindow(repo.id, lease.role, lease.client);
     this.appendLog(
       repo.id,
       lease.role,

@@ -63,6 +63,11 @@ export interface ClientLauncherConfig {
   env?: Record<string, string>;
   executionMode: LaunchExecutionMode;
   model?: string;
+  /**
+   * Windows only: when a headless runner starts, open a window that shows its live output
+   * (a read-only view of the role log; closing it does not stop the agent). Default on.
+   */
+  liveWindow?: boolean;
   /** Optional Antigravity projectId / GitHub workflow filename */
   targetId?: string;
 }
