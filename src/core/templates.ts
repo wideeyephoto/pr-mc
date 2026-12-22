@@ -97,8 +97,11 @@ export function getEffectiveTemplate(
   client: AgentClientId,
 ): string {
   const roleScripts = repo.customScripts?.[role];
-  if (roleScripts?.[client]) return roleScripts[client]!;
-  if (roleScripts?.default) return roleScripts.default;
+  // A saved script that is not plain text (for example a PowerShell object) is ignored, never run.
+  const own = roleScripts?.[client];
+  if (typeof own === 'string' && own.trim()) return own;
+  const shared = roleScripts?.default;
+  if (typeof shared === 'string' && shared.trim()) return shared;
   return role === 'pr_mc' ? DEFAULT_PR_MC_SCRIPT : DEFAULT_MIGRATION_OWNER_SCRIPT;
 }
 

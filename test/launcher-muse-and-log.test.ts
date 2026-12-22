@@ -59,3 +59,64 @@ describe('role log', () => {
     expect(line).toBe('15:50:07 system Spawned muse headless runner');
   });
 });
+
+describe('saved runbook scripts', () => {
+  it('ignores a saved script that is not plain text', async () => {
+    const { createDefaultRepoConfig } = await import('../src/core/config.js');
+    const { getEffectiveTemplate, DEFAULT_PR_MC_SCRIPT } = await import('../src/core/templates.js');
+    const repo = createDefaultRepoConfig('acme', 'shop');
+    // What Windows PowerShell 5.1 sends for Get-Content output passed through ConvertTo-Json
+    (repo as { customScripts: unknown }).customScripts = {
+      pr_mc: { default: { value: 'rules', PSPath: 'C:\\x.md' } },
+    };
+    expect(getEffectiveTemplate(repo, 'pr_mc', 'muse')).toBe(DEFAULT_PR_MC_SCRIPT);
+  });
+
+  it('uses a plain-text script', async () => {
+    const { createDefaultRepoConfig } = await import('../src/core/config.js');
+    const { getEffectiveTemplate } = await import('../src/core/templates.js');
+    const repo = createDefaultRepoConfig('acme', 'shop');
+    repo.customScripts = { pr_mc: { default: '# LGQ runbook {{lease_id}}' } };
+    expect(getEffectiveTemplate(repo, 'pr_mc', 'muse')).toBe('# LGQ runbook {{lease_id}}');
+  });
+});
+
+describe('Muse event stream in the role log', () => {
+  const at = '2026-12-22T15:55:47.000Z';
+  const line = (payload_type: string, payload: unknown, extra: Record<string, unknown> = {}) =>
+    readableLogLine({
+      id: '1',
+      repoId: 'o/r',
+      role: 'pr_mc',
+      client: 'muse',
+      leaseId: 'l',
+      at,
+      stream: 'stdout',
+      text: JSON.stringify({ schema_version: 1, record_type: 'event', payload_type, payload, ...extra }),
+    });
+
+  it('drops bookkeeping events', () => {
+    expect(line('task.lifecycle.accepted', { event: { kind: 'accepted' } })).toBeNull();
+    expect(line('task.stream.linked', {})).toBeNull();
+    expect(line('runtime.command.accepted', {}, { record_type: 'reconciliation' })).toBeNull();
+    expect(line('task.lifecycle.proposed', { event: { task_kind: 'model.meta.response' } })).toBeNull();
+    expect(line('tool.result', { correlation_facts: { outcome: 'success', tool_name: 'powershell' } })).toBeNull();
+  });
+
+  it('names tool calls and commands', () => {
+    expect(line('task.lifecycle.proposed', { event: { task_kind: 'tool.mcp__pr_mc__heartbeat' } })).toBe(
+      '15:55:47 stdout tool pr-mc heartbeat',
+    );
+    const chunk = JSON.stringify({ chunk_id: 'exec-1-1', command: 'git fetch origin main --quiet', output: 'x' });
+    expect(line('task.lifecycle.output', { event: { chunk } })).toBe('15:55:47 stdout ran git fetch origin main --quiet');
+  });
+
+  it('flags failed tools and shows what Muse says', () => {
+    expect(line('tool.result', { correlation_facts: { outcome: 'error', tool_name: 'powershell' } })).toBe(
+      '15:55:47 stdout FAIL powershell error',
+    );
+    expect(line('turn.output.text', { text: 'Merged #5521 on its train run.' })).toBe(
+      '15:55:47 stdout says Merged #5521 on its train run.',
+    );
+  });
+});
